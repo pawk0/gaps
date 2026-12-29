@@ -190,6 +190,11 @@ class WindowsVolumeTest(unittest.TestCase):
         compressed.write_bytes(b"abcd" * CLUSTER * 16)
         self.assertEqual(run("compact", "/c", str(compressed)).returncode, 0)
         self.assert_refused("compressed or sparse", gap, compressed, "--side", "left")
+        packed = self.dir / "packed.exe"
+        packed.write_bytes(b"abcd" * CLUSTER * 16)
+        result = run("compact", "/c", "/exe:xpress4k", str(packed))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_refused("compressed or sparse", gap, packed, "--side", "left")
         sparse = self.write("sparse.bin", 64)
         self.assertEqual(run("fsutil", "sparse", "setflag", str(sparse)).returncode, 0)
         self.assert_refused("compressed or sparse", gap, sparse, "--side", "left")

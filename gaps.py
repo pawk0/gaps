@@ -63,7 +63,7 @@ LOOKUP_HEADER = struct.Struct("<III")
 LOOKUP_ENTRY = struct.Struct("<IIqq")
 # Each lookup call is very expensive, so ask about many clusters at once.
 LOOKUP_CLUSTERS_PER_CALL = 4096
-LOOKUP_BUFFER_BYTES = 1024 * 1024
+LOOKUP_BUFFER_BYTES = 4 * 1024 * 1024  # too small means doing the work twice
 LOOKUP_BUFFER_LIMIT = 512 * 1024 * 1024
 
 # Files are moved in pieces so that Ctrl+C works during large moves.
@@ -247,7 +247,10 @@ def scan_volume(k32, volume):
 
 def clean_stream_name(drive, name):
     """Turn a name such as "\\dir\\a.txt::$DATA" into "C:\\dir\\a.txt"."""
-    name = re.sub(r"(::\$DATA|:\$I30:\$INDEX_ALLOCATION)$", "", name)
+    # WofCompressedData holds the contents of files compressed by Windows itself.
+    name = re.sub(
+        r"(:(WofCompressedData)?:\$DATA|:\$I30:\$INDEX_ALLOCATION)$", "", name,
+    )
     return drive + name if name.startswith("\\") else name
 
 
