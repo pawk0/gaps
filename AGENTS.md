@@ -7,23 +7,20 @@ Decide by what the code touches:
 
 **Test on Linux**, in `tests/test_logic.py`, if it only computes, parses or prints:
 
-- finding gaps in a bitmap: `find_gaps`, `free_runs_in_byte`
-- placement: `take_space`, `is_at`, `check_fit`
-- parsing and formatting: `parse_*` for single values, `format_*`, `clean_stream_name`
-- output: `print_csv`, `print_table`, `Progress`
+- finding gaps in a volume bitmap that is already in memory
+- working out where files go in a gap and whether they fit
+- parsing arguments and formatting IDs, sizes and names
+- the CSV, the table and the progress line
 
 These tests must pass on any system, without `GAPS_TEST_DRIVE`.
 
 **Always test on Windows**, in `tests/test_windows.py`, if it touches a volume, a file or
 a Windows API:
 
-- anything that takes `k32`, a volume or a file handle, and the structures and constants
-  passed to `DeviceIoControl`
-- moving and copying: `move_*`, `place_new_file`, `keep_folder_out_of_gap`, `copy_*`,
-  `set_file_size`, `hash_from_disk`
-- paths, links, attributes and dates: `long_path`, `walk`, `resolve_*`, `list_moves`,
-  `list_copies`
-- the commands as a whole: `run_list`, `run_move`, `run_copy`
+- anything that calls Windows, and the structures and constants passed to it
+- reading where files are, and moving, copying and verifying them
+- paths, folders, links, attributes and dates
+- listing, moving and copying as whole commands
 
 Do not mock Windows calls to test these on Linux. That would test the mock, not where
 files end up on the disk. If such a function contains logic worth testing on its own,
