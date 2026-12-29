@@ -82,20 +82,19 @@ class WindowsVolumeTest(unittest.TestCase):
 
     def make_gap(self, clusters=200):
         """Return a listed gap that has a known file on both sides."""
-        # Windows chooses where new files go, so retry until three of them are
-        # next to each other. Failed attempts stay and fill up other gaps.
-        for attempt in range(10):
-            left = self.write(f"left \u0416 {attempt}.bin", 50)
-            middle = self.write(f"middle {attempt}.bin", clusters)
-            right = self.write(f"right {attempt}.bin", 50)
-            extents = [fsutil_extents(path) for path in (left, middle, right)]
-            start = extents[1][0][1]
-            if extents == [
-                [(0, start - 50, 50)], [(0, start, clusters)], [(0, start + clusters, 50)],
-            ]:
-                break
-        else:
-            self.fail("could not get three files next to each other")
+        left = self.write("left \u0416.bin", 50)
+        middle = self.write("middle.bin", clusters)
+        right = self.write("right.bin", 50)
+        # Windows chooses where new files go, so put them next to each other.
+        k32 = gaps_module.load_kernel32()
+        with gaps_module.open_volume(k32, DRIVE) as volume:
+            free, _ = gaps_module.scan_volume(k32, volume)
+            lcn = max(free, key=lambda gap: gap[1])[0]
+            for path, size in (left, 50), (middle, clusters), (right, 50):
+                gaps_module.place_new_file(k32, volume, str(path), size, lcn)
+                self.assert_at(path, lcn, size)
+                lcn += size
+        start = fsutil_extents(middle)[0][1]
         middle.unlink()
         del self.hashes[middle]
         # Freed clusters become available once the volume is flushed.

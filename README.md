@@ -1,7 +1,7 @@
 # defrag
 
 Lists the free-space gaps on a Windows volume, with their sizes and the files on
-both sides, and moves files into them.
+both sides, and moves or copies files into them.
 
 Install [uv](https://docs.astral.sh/uv/), then run from an Administrator prompt:
 
@@ -20,6 +20,18 @@ uv run gaps.py move C-1A2B C:\file.iso --side left --dry-run
 uv run gaps.py move C-1A2B C:\file.iso --side left
 ```
 
+Files to move must be on the same drive as the gap. Compressed and sparse files
+are not supported.
+
+To copy files from another drive into the gap, name the folder they should
+appear in. `--verify` reads each copy back from the disk and compares its SHA-256
+hash with the original:
+
+```
+uv run gaps.py copy C-1A2B D:\file.iso --to C:\isos --side left --verify
+```
+
+Existing files are never overwritten, and incomplete copies are deleted.
+
 With several files, the first one touches the chosen side and each further one
-touches the one before it. Files must be on the same drive as the gap.
-Compressed and sparse files are not supported.
+touches the one before it.
