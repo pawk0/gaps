@@ -82,6 +82,11 @@ class WindowsVolumeTest(unittest.TestCase):
         self.assertNotIn("warning", result.stderr)
         return list(csv.DictReader(io.StringIO(result.stdout)))
 
+    def gap_at(self, start):
+        found = [gap for gap in self.list_gaps() if int(gap["start_cluster"]) == start]
+        self.assertEqual(len(found), 1, f"no gap listed at cluster {start}")
+        return found[0]
+
     def make_gap(self, clusters=200):
         """Return a listed gap that has a known file on both sides."""
         left = self.write("left \u0416.bin", 50)
@@ -101,9 +106,7 @@ class WindowsVolumeTest(unittest.TestCase):
         del self.hashes[middle]
         # Freed clusters become available once the volume is flushed.
         run("fsutil", "volume", "flush", DRIVE)
-        found = [gap for gap in self.list_gaps() if int(gap["start_cluster"]) == start]
-        self.assertEqual(len(found), 1, f"no gap listed at cluster {start}")
-        gap = found[0]
+        gap = self.gap_at(start)
         self.assertEqual(int(gap["clusters"]), clusters)
         self.assertEqual(int(gap["size_bytes"]), clusters * CLUSTER)
         self.assertEqual(gap["left_file"], str(left))
@@ -190,7 +193,7 @@ class WindowsVolumeTest(unittest.TestCase):
         self.assert_refused("no clusters", gap, tiny, "--side", "left")
         self.assert_refused("is not on", gap, SCRIPT, "--side", "left")
         self.assert_refused("cannot read", gap, self.dir / "missing", "--side", "left")
-        self.assert_refused("no gap", f"{DRIVE[0]}-0", self.write("a.bin", 5), "--side", "left")
+        self.assert_refused("no gap", f"{DRIVE[0]}-0-1", self.write("a.bin", 5), "--side", "left")
 
         compressed = self.dir / "compressed.bin"
         compressed.write_bytes(b"abcd" * CLUSTER * 16)
@@ -199,6 +202,25 @@ class WindowsVolumeTest(unittest.TestCase):
         sparse = self.write("sparse.bin", 64)
         self.assertEqual(run("fsutil", "sparse", "setflag", str(sparse)).returncode, 0)
         self.assert_refused("compressed or sparse", gap, sparse, "--side", "left")
+
+    def test_refuses_gap_that_changed_size(self):
+        old, start, end = self.make_gap()
+        first, second = self.write("first.bin", 30), self.write("second.bin", 10)
+        self.move(old, first, "--side", "right")
+        before = fsutil_extents(second)
+        # The gap still starts at the same cluster and the file would fit.
+        for side in ("left", "right"):
+            self.assert_refused("has changed size", old, second, "--side", side)
+            self.assert_refused(
+                "has changed size", old, SCRIPT, "--side", side, "--to", self.dir,
+                command="copy",
+            )
+        self.assertEqual(fsutil_extents(second), before)
+        self.assertFalse((self.dir / SCRIPT.name).exists())
+        new = self.gap_at(start)
+        self.assertEqual(int(new["clusters"]), 170)
+        self.move(new["id"], second, "--side", "right")
+        self.assert_at(second, end - 40, 10)
 
     def make_sources(self, **sizes):
         """Return files of the given sizes in bytes on another drive."""
@@ -269,6 +291,8 @@ class WindowsVolumeTest(unittest.TestCase):
             self.assertIn(self.hashes[path], result.stdout)
             self.assertEqual((folder / path.name).read_bytes(), path.read_bytes())
             self.assert_at(folder / path.name, lcn, size)
+            if side == "right":
+                gap = self.gap_at(start)["id"]  # the copy made it shorter
         # The originals stay where they are; tearDown checks their contents.
         self.assertEqual([fsutil_extents(path) for path in (first, second)], before)
 
@@ -383,13 +407,14 @@ class WindowsVolumeTest(unittest.TestCase):
         # Windows does not offer this compression on the virtual disk, so use a
         # temporary file on the system drive and --dry-run to change nothing.
         system = os.environ["SystemDrive"]
-        listing = gaps(system, "--no-files", "--csv", "--top", 1)
-        gap = next(csv.DictReader(io.StringIO(listing.stdout)))["id"]
         with tempfile.TemporaryDirectory(dir=f"{system}\\Windows\\Temp") as folder:
             packed = Path(folder) / "packed.exe"
             packed.write_bytes(b"abcd" * CLUSTER * 16)
             result = run("compact", "/c", "/exe:xpress4k", str(packed))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Last, because the system may change the gap at any time.
+            listing = gaps(system, "--no-files", "--csv", "--top", 1)
+            gap = next(csv.DictReader(io.StringIO(listing.stdout)))["id"]
             self.assert_refused(
                 "compressed or sparse", gap, packed, "--side", "left", "--dry-run",
             )

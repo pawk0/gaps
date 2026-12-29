@@ -11,14 +11,17 @@ uv run gaps.py C:
 
 uv creates the environment on first use. See `uv run gaps.py --help` for options.
 
-Each gap has an ID such as `C-1A2B`, which stays the same for as long as the gap
-starts at the same cluster. Use it to move files into the gap, against its left
-or right side:
+Each gap has an ID such as `C-1A2B-5K`, made of the drive, the first cluster and
+the length. Use it to move files into the gap, against its left or right side:
 
 ```
-uv run gaps.py move C-1A2B C:\file.iso --side left --dry-run
-uv run gaps.py move C-1A2B C:\file.iso --side left
+uv run gaps.py move C-1A2B-5K C:\file.iso --side left --dry-run
+uv run gaps.py move C-1A2B-5K C:\file.iso --side left
 ```
+
+If the gap has moved, grown or shrunk since it was listed, its ID is refused; list
+the gaps again to get the new one. Putting files into a gap changes it too, so
+name all files in one command where possible.
 
 Files to move must be on the same drive as the gap. Compressed and sparse files
 are not supported.
@@ -28,7 +31,7 @@ appear in. `--verify` reads each copy back from the disk and compares its SHA-25
 hash with the original:
 
 ```
-uv run gaps.py copy C-1A2B D:\file.iso --to C:\isos --side left --verify
+uv run gaps.py copy C-1A2B-5K D:\file.iso --to C:\isos --side left --verify
 ```
 
 Existing files are never overwritten, and incomplete copies are deleted.
