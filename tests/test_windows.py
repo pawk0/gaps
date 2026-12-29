@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -190,14 +191,24 @@ class WindowsVolumeTest(unittest.TestCase):
         compressed.write_bytes(b"abcd" * CLUSTER * 16)
         self.assertEqual(run("compact", "/c", str(compressed)).returncode, 0)
         self.assert_refused("compressed or sparse", gap, compressed, "--side", "left")
-        packed = self.dir / "packed.exe"
-        packed.write_bytes(b"abcd" * CLUSTER * 16)
-        result = run("compact", "/c", "/exe:xpress4k", str(packed))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assert_refused("compressed or sparse", gap, packed, "--side", "left")
         sparse = self.write("sparse.bin", 64)
         self.assertEqual(run("fsutil", "sparse", "setflag", str(sparse)).returncode, 0)
         self.assert_refused("compressed or sparse", gap, sparse, "--side", "left")
+
+    def test_refuses_file_compressed_by_windows(self):
+        # Windows does not offer this compression on the virtual disk, so use a
+        # temporary file on the system drive and --dry-run to change nothing.
+        system = os.environ["SystemDrive"]
+        listing = gaps(system, "--no-files", "--csv", "--top", 1)
+        gap = list(csv.DictReader(io.StringIO(listing.stdout)))[0]["id"]
+        with tempfile.TemporaryDirectory(dir=f"{system}\\Windows\\Temp") as folder:
+            packed = Path(folder) / "packed.exe"
+            packed.write_bytes(b"abcd" * CLUSTER * 16)
+            result = run("compact", "/c", "/exe:xpress4k", str(packed))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assert_refused(
+                "compressed or sparse", gap, packed, "--side", "left", "--dry-run",
+            )
 
 
 if __name__ == "__main__":
