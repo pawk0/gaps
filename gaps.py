@@ -191,8 +191,8 @@ def parse_args(argv):
         help="ignore gaps smaller than SIZE, e.g. 64K, 10M, 1G",
     )
     parser.add_argument(
-        "-s", "--sort", choices=["location", "size"], default="location",
-        help="order by position on the volume (default) or largest first",
+        "-s", "--sort", choices=["size", "location"], default="size",
+        help="order largest first (default) or by position on the volume",
     )
     parser.add_argument(
         "-n", "--top", type=parse_count, metavar="N",
