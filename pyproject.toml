@@ -5,3 +5,6 @@ description = "List the free-space gaps on a Windows volume"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
+
+[tool.ruff.lint]
+extend-select = ["PTH"]  # use pathlib instead of os.path and open()
