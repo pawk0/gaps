@@ -22,11 +22,13 @@ SCRIPT = Path(__file__).resolve().parent.parent / "gaps.py"
 CLUSTER = 4096
 
 sys.path.insert(0, str(SCRIPT.parent))
-import gaps as gaps_module  # noqa: E402
+import gaps as gaps_module
 
 
 def run(*command):
-    return subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+    return subprocess.run(
+        command, capture_output=True, check=False, encoding="utf-8", errors="replace",
+    )
 
 
 def gaps(*args):
@@ -42,7 +44,7 @@ def fsutil_extents(path):
         tuple(int(value, 16) for value in match)[0::2] + (int(match[1], 16),)
         for match in re.findall(
             r"VCN: 0x([0-9a-f]+)\s+Clusters: 0x([0-9a-f]+)\s+LCN: 0x([0-9a-f]+)",
-            result.stdout, re.I,
+            result.stdout, re.IGNORECASE,
         )
     ]
 
@@ -382,7 +384,7 @@ class WindowsVolumeTest(unittest.TestCase):
         # temporary file on the system drive and --dry-run to change nothing.
         system = os.environ["SystemDrive"]
         listing = gaps(system, "--no-files", "--csv", "--top", 1)
-        gap = list(csv.DictReader(io.StringIO(listing.stdout)))[0]["id"]
+        gap = next(csv.DictReader(io.StringIO(listing.stdout)))["id"]
         with tempfile.TemporaryDirectory(dir=f"{system}\\Windows\\Temp") as folder:
             packed = Path(folder) / "packed.exe"
             packed.write_bytes(b"abcd" * CLUSTER * 16)

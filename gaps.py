@@ -574,7 +574,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
                         if copied > size:
                             break
                         writer.write(chunk)
-                        if verify:
+                        if digest:
                             digest.update(chunk)
                         progress.update(copied)
                     if copied != size:
@@ -584,7 +584,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
                     writer.flush()
                     os.fsync(writer.fileno())
 
-                if verify and hash_from_disk(k32, destination, size) != digest.hexdigest():
+                if digest and hash_from_disk(k32, destination, size) != digest.hexdigest():
                     raise OSError("the hash of the copy does not match the original")
                 with open_file(k32, destination) as handle:
                     if target is not None and not is_at(read_extents(k32, handle), target):
@@ -602,7 +602,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
         shutil.copystat(long_path(source), long_path(destination))
     except OSError as exc:
         print(f"warning: cannot copy the dates of {source}: {exc}", file=sys.stderr)
-    return target, clusters, digest.hexdigest() if verify else None
+    return target, clusters, digest.hexdigest() if digest else None
 
 
 def format_gap_id(drive, start):
@@ -641,14 +641,14 @@ def parse_gap_id(text):
 
 
 def parse_size(text):
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?", text, re.I | re.A)
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?", text, re.IGNORECASE | re.ASCII)
     if not match:
         raise argparse.ArgumentTypeError(f"not a size: {text!r} (try 64K, 10M, 1G)")
     return int(float(match.group(1)) * 1024 ** " KMGT".index(match.group(2).upper() or " "))
 
 
 def parse_count(text):
-    if not re.fullmatch(r"\d+", text, re.A) or int(text) < 1:
+    if not re.fullmatch(r"\d+", text, re.ASCII) or int(text) < 1:
         raise argparse.ArgumentTypeError(f"not a positive whole number: {text!r}")
     return int(text)
 
@@ -917,7 +917,7 @@ def run_copy(args):
             except OSError as exc:
                 raise Failure(f"cannot copy {source}: {exc}\nFiles after it were not "
                               "copied.") from exc
-        if clusters:
+        if clusters and target is not None:
             where = f"clusters {target}-{target + clusters - 1}"
         else:
             where = "no clusters, because it is empty or small enough for the MFT"
@@ -941,9 +941,10 @@ def main(argv=None):
         return 1
 
     # File names can contain characters that the output encoding lacks.
-    sys.stdout.reconfigure(errors="backslashreplace")
-    sys.stderr.reconfigure(errors="backslashreplace")
+    sys.stdout.reconfigure(errors="backslashreplace")  # pyrefly: ignore[missing-attribute]
+    sys.stderr.reconfigure(errors="backslashreplace")  # pyrefly: ignore[missing-attribute]
     if getattr(args, "csv", False):
+        # pyrefly: ignore[missing-attribute]
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
     try:

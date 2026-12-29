@@ -6,5 +6,17 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
+# Not called "dev", which uv would install for everyone who runs gaps.py.
+[dependency-groups]
+lint = [
+    "pyrefly>=1.5.3",
+    "ruff>=0.17.8",
+]
+
 [tool.ruff.lint]
 extend-select = ["PTH"]  # use pathlib instead of os.path and open()
+
+[tool.pyrefly]
+preset = "default"
+python-version = "3.10"  # the oldest supported version
+python-platform = "win32"  # ctypes.WinDLL and msvcrt only exist there
