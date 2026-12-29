@@ -19,8 +19,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
 
       - name: Create a throwaway virtual disk
         shell: pwsh
@@ -41,7 +41,14 @@ jobs:
           GAPS_TEST_DRIVE: "T:"
 
       - name: Check the virtual disk for errors
+        if: ${{ !cancelled() }}
         run: "chkdsk T:"
 
       - name: List gaps on the system drive (read only)
-        run: "uv run gaps.py C: --top 5"
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          uv run gaps.py C: --top 5
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Measure-Command { uv run gaps.py C: | Select-Object -Last 8 | Out-Host } | Select-Object TotalSeconds
+          exit $LASTEXITCODE

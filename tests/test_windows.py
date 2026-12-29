@@ -77,12 +77,20 @@ class WindowsVolumeTest(unittest.TestCase):
 
     def make_gap(self, clusters=200):
         """Return a listed gap that has a known file on both sides."""
-        left = self.write("left \u0416.bin", 50)
-        middle = self.write("middle.bin", clusters)
-        right = self.write("right.bin", 50)
-        for path in (left, middle, right):
-            self.assertEqual(len(fsutil_extents(path)), 1, f"{path} is fragmented")
-        start = fsutil_extents(middle)[0][1]
+        # Windows chooses where new files go, so retry until three of them are
+        # next to each other. Failed attempts stay and fill up other gaps.
+        for attempt in range(10):
+            left = self.write(f"left \u0416 {attempt}.bin", 50)
+            middle = self.write(f"middle {attempt}.bin", clusters)
+            right = self.write(f"right {attempt}.bin", 50)
+            extents = [fsutil_extents(path) for path in (left, middle, right)]
+            start = extents[1][0][1]
+            if extents == [
+                [(0, start - 50, 50)], [(0, start, clusters)], [(0, start + clusters, 50)],
+            ]:
+                break
+        else:
+            self.fail("could not get three files next to each other")
         middle.unlink()
         del self.hashes[middle]
         # Freed clusters become available once the volume is flushed.
