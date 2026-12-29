@@ -268,22 +268,22 @@ def test_move_large_file(work):
     assert_at(path, start, 18000)
 
 
-@pytest.mark.parametrize("origin", ["left", "right"])
+@pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("clusters", [200, 50, 7, 1])
-def test_slide(work, origin, clusters):
+def test_slide(work, side, clusters):
     # The files next to the gap have 50 clusters, so they can be larger than it.
     gap, start, end = work.make_gap(clusters)
     left, right = work.dir / "left \u0416.bin", work.dir / "right.bin"
-    moved, other = (left, right) if origin == "left" else (right, left)
+    moved, other = (left, right) if side == "right" else (right, left)
     before = [fsutil_extents(path) for path in (moved, other)]
-    result = gaps("slide", gap, "--from", origin, "--dry-run")
+    result = gaps("slide", gap, "--to", side, "--dry-run")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "would move" in result.stdout
     assert [fsutil_extents(path) for path in (moved, other)] == before
 
-    result = gaps("slide", gap, "--from", origin)
+    result = gaps("slide", gap, "--to", side)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert_at(moved, end - 50 if origin == "left" else start, 50)
+    assert_at(moved, end - 50 if side == "right" else start, 50)
     assert fsutil_extents(other) == before[1]
 
 
@@ -292,10 +292,10 @@ def test_slide_large_file(work):
     gap, start, end = work.make_gap(20000)
     path = work.write("large.bin", 14000)
     move(gap, path, "--side", "left")
-    for origin, lcn in ("left", end - 14000), ("right", start):
-        gap = gap_at(start + 14000 if origin == "left" else start)
+    for side, lcn in ("right", end - 14000), ("left", start):
+        gap = gap_at(start + 14000 if side == "right" else start)
         assert int(gap["clusters"]) == 6000
-        result = gaps("slide", gap["id"], "--from", origin)
+        result = gaps("slide", gap["id"], "--to", side)
         assert result.returncode == 0, result.stdout + result.stderr
         assert_at(path, lcn, 14000)
         run("fsutil", "volume", "flush", DRIVE)
@@ -315,7 +315,7 @@ def test_slide_file_in_several_pieces(work):
         return gap_at(start + 10)["id"]
 
     path = work.make_fragmented("small.bin")
-    result = gaps("slide", put_first_piece_left(path), "--from", "left")
+    result = gaps("slide", put_first_piece_left(path), "--to", "right")
     assert result.returncode == 0, result.stdout + result.stderr
     assert_at(path, end - 50, 50)
     run("fsutil", "volume", "flush", DRIVE)
@@ -323,17 +323,17 @@ def test_slide_file_in_several_pieces(work):
     big = work.write("big.bin", 300)
     gap = put_first_piece_left(big)
     before = fsutil_extents(big)
-    assert_refused("several pieces and larger", gap, "--from", "left", command="slide")
+    assert_refused("several pieces and larger", gap, "--to", "right", command="slide")
     assert fsutil_extents(big) == before
 
 
 def test_slide_refusals(work):
     old, start, _ = work.make_gap()
     move(old, work.write("a.bin", 5), "--side", "right")
-    assert_refused("has changed size", old, "--from", "left", command="slide")
+    assert_refused("has changed size", old, "--to", "right", command="slide")
     last = list_gaps()[-1]
     assert last["right_file"] == "(end of volume)"
-    assert_refused("no file to move", last["id"], "--from", "right", command="slide")
+    assert_refused("no file to move", last["id"], "--to", "left", command="slide")
 
     compressed = work.dir / "compressed.bin"
     compressed.write_bytes(os.urandom(CLUSTER * 16))
@@ -342,7 +342,7 @@ def test_slide_refusals(work):
     run("fsutil", "volume", "flush", DRIVE)
     lcn = max(lcn + clusters for _, lcn, clusters in fsutil_extents(compressed))
     before = fsutil_extents(compressed)
-    assert_refused("compressed or sparse", gap_at(lcn)["id"], "--from", "left", command="slide")
+    assert_refused("compressed or sparse", gap_at(lcn)["id"], "--to", "right", command="slide")
     assert fsutil_extents(compressed) == before
 
 

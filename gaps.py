@@ -7,7 +7,7 @@
                                                         copy a file into a gap
     gaps.py copy C-1A2B-5K D:\\music --to C:\\ --side left
                                                         copy a folder into a gap
-    gaps.py slide C-1A2B-5K --from left                 move the file on the left of
+    gaps.py slide C-1A2B-5K --to right                  move the file on the left of
                                                         a gap to its right end
 
 Uses the Windows defragmentation API: gaps come from the volume's cluster
@@ -481,20 +481,20 @@ def order_moves(extents, target):
             yield vcn, min(distance, size - vcn)
 
 
-def slide_target(extents, gap, origin):
+def slide_target(extents, gap, side):
     """Return where a file next to a gap goes to touch the opposite end of the gap.
 
-    origin is the side of the gap that the file is on.
+    side is the end of the gap that it goes to, so the file is on the other side.
     """
     start, count = gap
-    neighbour = start - 1 if origin == "left" else start + count
+    neighbour = start - 1 if side == "right" else start + count
     if not any(lcn <= neighbour < lcn + length for _, lcn, length in extents):
         raise Failure("the file next to the gap has changed; list the gaps again")
     size = sum(length for _, _, length in extents)
     if size > count and not is_at(extents, extents[0][1]):
         raise Failure("the file is in several pieces and larger than the gap; "
                       "move it into a larger gap first")
-    return start + count - size if origin == "left" else start
+    return start + count - size if side == "right" else start
 
 
 def move_file(k32, volume, path, size, target, label="moving"):
@@ -844,9 +844,9 @@ def parse_slide_args(argv):
     )
     parser.add_argument("gap", type=parse_gap_id, help="gap ID from the list, e.g. C-1A2B-5K")
     parser.add_argument(
-        "-f", "--from", dest="origin", choices=["left", "right"], required=True,
-        help="left: move the file before the gap to the right end; right: move the "
-             "file after the gap to the left end",
+        "-t", "--to", dest="side", choices=["left", "right"], required=True,
+        help="direction to move in; left: the file after the gap moves to its left "
+             "end; right: the file before the gap moves to its right end",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -1080,16 +1080,16 @@ def run_slide(args):
             names = find_neighbours(k32, volume, drive, [gap], total)[0]
     except OSError as exc:
         raise Failure(f"cannot look up the file next to the gap: {exc}") from exc
-    name = names[0 if args.origin == "left" else 1]
+    origin, name = ("left", names[0]) if args.side == "right" else ("right", names[1])
     if not name.startswith(drive + "\\"):
-        raise Failure(f"there is no file to move on the {args.origin} of gap "
+        raise Failure(f"there is no file to move on the {origin} of gap "
                       f"{format_gap_id(drive, gap)}: {name}")
 
     path = Path(name)
     try:
         size = count_movable_clusters(k32, path)
         with open_file(k32, path) as handle:
-            target = slide_target(read_extents(k32, handle), gap, args.origin)
+            target = slide_target(read_extents(k32, handle), gap, args.side)
         description = f"the index of {path}" if long_path(path).is_dir() else path
     except OSError as exc:
         raise Failure(f"cannot read {path}: {exc}") from exc
@@ -1097,8 +1097,8 @@ def run_slide(args):
         raise Failure(f"cannot move {path}: {exc}") from exc
 
     print(f"to move: {description} ({format_size(size * cluster_size)})\n"
-          f"from the {args.origin} of gap {format_gap_id(drive, gap)} "
-          f"({format_size(gap[1] * cluster_size)}) to its other end", flush=True)
+          f"from the {origin} of gap {format_gap_id(drive, gap)} "
+          f"({format_size(gap[1] * cluster_size)}) to its {args.side} end", flush=True)
     if not args.dry_run:
         try:
             with open_volume(k32, drive) as volume:
