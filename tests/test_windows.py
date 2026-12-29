@@ -277,29 +277,53 @@ class WindowsVolumeTest(unittest.TestCase):
         self.assertEqual(run("compact", "/c", str(compressed)).returncode, 0)
         refused("compresses new files", small, to=compressed)
 
+    def copy_in_process(self, gap, source, terminal):
+        """Copy with --verify; return (exit code, output, error output)."""
+        output, errors = (
+            io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="") for _ in range(2)
+        )
+        errors.isatty = lambda: terminal
+        with mock.patch("sys.stderr", errors), mock.patch("sys.stdout", output):
+            code = gaps_module.main(
+                ["copy", gap, str(source), "--to", str(self.dir), "--side", "left", "--verify"]
+            )
+        texts = []
+        for stream in (output, errors):
+            stream.flush()
+            texts.append(stream.buffer.getvalue().decode())
+        return code, *texts
+
     def test_failed_verification_deletes_the_copy(self):
         gap, _, _ = self.make_gap()
         source, = self.make_sources(source=5 * CLUSTER)
         real = gaps_module.hash_from_disk
 
-        def corrupt_then_hash(k32, path):
+        def corrupt_then_hash(k32, path, size):
             with open(path, "r+b") as file:
                 byte = file.read(1)
                 file.seek(0)
                 file.write(bytes([byte[0] ^ 1]))
-            return real(k32, path)
+            return real(k32, path, size)
 
-        errors = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
-        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
-        with mock.patch.object(gaps_module, "hash_from_disk", corrupt_then_hash), \
-                mock.patch("sys.stderr", errors), mock.patch("sys.stdout", output):
-            code = gaps_module.main(
-                ["copy", gap, str(source), "--to", str(self.dir), "--side", "left", "--verify"]
-            )
-        errors.flush()
+        with mock.patch.object(gaps_module, "hash_from_disk", corrupt_then_hash):
+            code, _, errors = self.copy_in_process(gap, source, terminal=False)
         self.assertEqual(code, 1)
-        self.assertIn(b"does not match", errors.buffer.getvalue())
+        self.assertIn("does not match", errors)
         self.assertFalse((self.dir / source.name).exists())
+
+    def test_copy_progress(self):
+        gap, start, _ = self.make_gap(5000)
+        source, = self.make_sources(source=5000 * CLUSTER)
+        with mock.patch.object(gaps_module, "PROGRESS_INTERVAL", 0):
+            code, output, errors = self.copy_in_process(gap, source, terminal=True)
+        self.assertEqual(code, 0, errors)
+        self.assertRegex(errors, r"\rcopying  20%  4\.00 MiB of 19\.53 MiB  \S+ \S+/s  0:00:\d\d left")
+        self.assertIn("\rcopying 100%", errors)
+        self.assertIn("\rwaiting for the disk", errors)
+        self.assertIn("\rverifying 100%", errors)
+        self.assertRegex(errors, r"\r +\r$")
+        self.assertNotIn("%", output)
+        self.assert_at(self.assert_copied(source), start, 5000)
 
     def test_new_file_overlapping_its_target(self):
         # Windows may allocate a new file inside the gap but at the wrong spot.

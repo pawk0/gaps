@@ -29,6 +29,7 @@ import shutil
 import stat
 import struct
 import sys
+import time
 from contextlib import contextmanager
 from ctypes import wintypes
 
@@ -76,6 +77,7 @@ LOOKUP_BUFFER_LIMIT = 512 * 1024 * 1024
 # Files are moved in pieces so that Ctrl+C works during large moves.
 MOVE_CHUNK_CLUSTERS = 16384
 COPY_CHUNK_BYTES = 4 * 1024 * 1024
+PROGRESS_INTERVAL = 0.25  # seconds
 
 BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -464,14 +466,57 @@ def set_file_size(k32, file, size):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def hash_from_disk(k32, path):
+class Progress:
+    """A progress line on stderr that is updated in place and finally removed.
+
+    Shows nothing if stderr is not a terminal or the work is done right away.
+    """
+
+    def __init__(self, label, total):
+        self.label = label
+        self.total = total
+        self.enabled = sys.stderr.isatty()
+        self.started = self.shown = time.monotonic()
+        self.width = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.show("")
+        if self.width:
+            print("\r", end="", file=sys.stderr, flush=True)
+
+    def show(self, text):
+        if self.enabled and (text or self.width):
+            # A line that wraps could not be overwritten.
+            text = text[:shutil.get_terminal_size().columns - 1]
+            print("\r" + text.ljust(self.width), end="", file=sys.stderr, flush=True)
+            self.width = max(self.width, len(text))
+
+    def update(self, done):
+        now = time.monotonic()
+        if now - self.shown < PROGRESS_INTERVAL:
+            return
+        self.shown = now
+        speed = done / max(now - self.started, 0.001)
+        seconds = int((self.total - done) / max(speed, 1))
+        self.show(f"{self.label} {done * 100 // max(self.total, 1):3}%  {format_size(done)} of "
+                  f"{format_size(self.total)}  {format_size(int(speed))}/s  "
+                  f"{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02} left")
+
+
+def hash_from_disk(k32, path, size):
     """Return the SHA-256 of a file, read from the disk and not from the cache."""
     digest = hashlib.sha256()
     # Unbuffered reads need memory that is aligned to the sector size.
     memory = mmap.mmap(-1, COPY_CHUNK_BYTES)
     buffer = (ctypes.c_char * COPY_CHUNK_BYTES).from_buffer(memory)
     returned = wintypes.DWORD()
-    with open_handle(k32, long_path(path), GENERIC_READ, FILE_FLAG_NO_BUFFERING) as handle:
+    done = 0
+    with open_handle(
+        k32, long_path(path), GENERIC_READ, FILE_FLAG_NO_BUFFERING,
+    ) as handle, Progress("verifying", size) as progress:
         while True:
             if not k32.ReadFile(
                 handle, buffer, COPY_CHUNK_BYTES, ctypes.byref(returned), None,
@@ -481,6 +526,8 @@ def hash_from_disk(k32, path):
                     break
                 raise ctypes.WinError(error)
             digest.update(memoryview(buffer)[:returned.value])
+            done += returned.value
+            progress.update(done)
             if returned.value < COPY_CHUNK_BYTES:
                 break
     return digest.hexdigest()
@@ -509,19 +556,23 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
                     place_new_file(k32, volume, destination, clusters, target)
 
                 copied = 0
-                while chunk := reader.read(COPY_CHUNK_BYTES):
-                    copied += len(chunk)
-                    if copied > size:
-                        break
-                    writer.write(chunk)
-                    if verify:
-                        digest.update(chunk)
-                if copied != size:
-                    raise OSError("the file changed while it was being copied")
-                writer.flush()
-                os.fsync(writer.fileno())
+                with Progress("copying", size) as progress:
+                    while chunk := reader.read(COPY_CHUNK_BYTES):
+                        copied += len(chunk)
+                        if copied > size:
+                            break
+                        writer.write(chunk)
+                        if verify:
+                            digest.update(chunk)
+                        progress.update(copied)
+                    if copied != size:
+                        raise OSError("the file changed while it was being copied")
+                    # Much of the file may only be in memory so far.
+                    progress.show("waiting for the disk to finish writing...")
+                    writer.flush()
+                    os.fsync(writer.fileno())
 
-                if verify and hash_from_disk(k32, destination) != digest.hexdigest():
+                if verify and hash_from_disk(k32, destination, size) != digest.hexdigest():
                     raise OSError("the hash of the copy does not match the original")
                 with open_file(k32, destination) as handle:
                     if target is not None and not is_at(read_extents(k32, handle), target):

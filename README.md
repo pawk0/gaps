@@ -31,7 +31,8 @@ hash with the original:
 uv run gaps.py copy C-1A2B D:\file.iso --to C:\isos --side left --verify
 ```
 
-Existing files are never overwritten, and incomplete copies are deleted.
+Existing files are never overwritten, and incomplete copies are deleted. Progress
+is shown while copying and verifying, unless the error output is redirected.
 
 With several files, the first one touches the chosen side and each further one
 touches the one before it.
