@@ -13,6 +13,8 @@ slightly out of date when it is printed.
 import argparse
 import csv
 import ctypes
+import errno
+import os
 import re
 import struct
 import sys
@@ -217,6 +219,20 @@ def print_table(gaps, cluster_size):
         print(f"{start:>15}  {count:>15}  {format_size(count * cluster_size):>12}")
 
 
+def print_report(gaps, cluster_size, args):
+    shown = gaps[:args.top]
+    if args.csv:
+        print_csv(shown, cluster_size)
+        return
+
+    print_table(shown, cluster_size)
+    total = sum(count for _, count in gaps) * cluster_size
+    largest = max((count for _, count in gaps), default=0) * cluster_size
+    print()
+    print(f"{len(gaps)} gaps ({len(shown)} shown), {format_size(total)} in total, "
+          f"largest {format_size(largest)}, cluster size {format_size(cluster_size)}")
+
+
 def main(argv=None):
     args = parse_args(argv)
     if sys.platform != "win32":
@@ -238,18 +254,18 @@ def main(argv=None):
 
     if args.sort == "size":
         gaps.sort(key=lambda gap: (-gap[1], gap[0]))
-    shown = gaps[:args.top]
 
-    if args.csv:
-        print_csv(shown, cluster_size)
-        return 0
-
-    print_table(shown, cluster_size)
-    total = sum(count for _, count in gaps) * cluster_size
-    largest = max((count for _, count in gaps), default=0) * cluster_size
-    print()
-    print(f"{len(gaps)} gaps ({len(shown)} shown), {format_size(total)} in total, "
-          f"largest {format_size(largest)}, cluster size {format_size(cluster_size)}")
+    try:
+        print_report(gaps, cluster_size, args)
+        sys.stdout.flush()
+    except OSError as exc:
+        # The reader went away, e.g. "more" was quit early. Windows reports
+        # that as EINVAL instead of EPIPE in some cases.
+        if exc.errno not in (errno.EPIPE, errno.EINVAL):
+            raise
+        # Send what is still buffered to nowhere, or Python would hit the same
+        # error again when it flushes stdout on exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     return 0
 
 
