@@ -9,9 +9,18 @@ dependencies = []
 # Not called "dev", which uv would install for everyone who runs gaps.py.
 [dependency-groups]
 lint = [
+    {include-group = "test"},  # pyrefly also checks the tests
     "pyrefly>=1.5.3",
     "ruff>=0.17.8",
 ]
+test = [
+    "pytest>=9",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]  # where gaps.py is
+tmp_path_retention_policy = "failed"  # some tests copy large files
 
 [tool.ruff.lint]
 extend-select = ["PTH"]  # use pathlib instead of os.path and open()

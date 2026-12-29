@@ -80,3 +80,13 @@ Check changes with [ruff](https://docs.astral.sh/ruff/) and
 uv run --group lint ruff check
 uv run --group lint pyrefly check
 ```
+
+Run the tests with [pytest](https://docs.pytest.org/):
+
+```
+uv run --group test pytest
+```
+
+They move and copy real files, so they are skipped unless `GAPS_TEST_DRIVE` names a
+throwaway NTFS volume labelled `GAPSTEST`, such as the virtual disk that the Windows
+workflow creates.
