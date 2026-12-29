@@ -6,6 +6,7 @@ locations are checked with fsutil rather than with gaps.py itself.
 """
 
 import csv
+import ctypes
 import hashlib
 import io
 import os
@@ -585,7 +586,7 @@ def test_copy_refusals(work, make_sources, make_source_folder):
 
 
 def test_failed_verification_deletes_the_copy(work, make_sources, run_in_process, monkeypatch):
-    gap, _, _ = work.make_gap()
+    gap, start, _ = work.make_gap()
     source, = make_sources(source=5 * CLUSTER)
     real = gaps_module.hash_from_disk
 
@@ -602,8 +603,60 @@ def test_failed_verification_deletes_the_copy(work, make_sources, run_in_process
         terminal=False,
     )
     assert code == 1
-    assert "does not match" in errors
+    destination = work.dir / source.name
+    assert f"error: VERIFICATION FAILED for {source}\n" in errors
+    assert f"read back from clusters {start}-{start + 4} does not match" in errors
+    assert f"The bad copy {destination} was deleted.\n" in errors
+    assert not destination.exists()
+
+
+def test_failed_verification_when_the_copy_is_unreadable(
+    work, make_sources, run_in_process, monkeypatch,
+):
+    gap, start, _ = work.make_gap()
+    source, = make_sources(source=5 * CLUSTER)
+
+    def fail_to_read(k32, path, size):
+        raise ctypes.WinError(23)  # ERROR_CRC
+
+    monkeypatch.setattr(gaps_module, "hash_from_disk", fail_to_read)
+    code, _, errors = run_in_process(
+        "copy", gap, source, "--to", work.dir, "--side", "left", "--verify",
+        terminal=False,
+    )
+    assert code == 1
+    assert f"error: VERIFICATION FAILED for {source}\n" in errors
+    assert f"could not be read back from clusters {start}-{start + 4}: [WinError 23]" in errors
     assert not (work.dir / source.name).exists()
+
+
+def test_failed_verification_when_the_copy_cannot_be_deleted(
+    work, make_sources, run_in_process, monkeypatch,
+):
+    gap, _, _ = work.make_gap()
+    source, = make_sources(source=5 * CLUSTER)
+    destination = work.dir / source.name
+    opened = []
+
+    def keep_open(k32, path, size):
+        opened.append(path.open("rb"))  # Windows does not delete it while it is open
+        return "wrong"
+
+    monkeypatch.setattr(gaps_module, "hash_from_disk", keep_open)
+    try:
+        code, _, errors = run_in_process(
+            "copy", gap, source, "--to", work.dir, "--side", "left", "--verify",
+            terminal=False,
+        )
+    finally:
+        for file in opened:
+            file.close()
+    assert code == 1
+    assert f"error: VERIFICATION FAILED for {source}\n" in errors
+    assert f"DO NOT USE the bad copy {destination}, which could not be deleted" in errors
+    assert "was deleted" not in errors
+    assert "incomplete" not in errors
+    assert destination.exists()
 
 
 def test_copy_progress(work, make_sources, run_in_process, monkeypatch):

@@ -257,6 +257,19 @@ def test_progress_shows_nothing(capsys, clock, set_terminal, columns):
     assert capsys.readouterr().err == ""
 
 
+def test_describe_failed_verification():
+    error = gaps.VerificationError("What was read back does not match.")
+    assert gaps.describe_failed_verification("D:\\a", "C:\\b\\a", error) == (
+        "VERIFICATION FAILED for D:\\a\n"
+        "What was read back does not match.\n"
+        "The bad copy C:\\b\\a was deleted.\n"
+        "Files after it were not copied.")
+    error.delete_error = OSError("in use")
+    text = gaps.describe_failed_verification("D:\\a", "C:\\b\\a", error)
+    assert "DO NOT USE the bad copy C:\\b\\a, which could not be deleted: in use\n" in text
+    assert "was deleted" not in text
+
+
 def test_refuses_other_systems(capsys, monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     assert gaps.main(["C:"]) == 1

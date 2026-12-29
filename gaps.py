@@ -103,6 +103,12 @@ class Failure(Exception):
     """An error to report to the user without a traceback."""
 
 
+class VerificationError(Exception):
+    """A finished copy could not be read back as it was written."""
+
+    delete_error = None  # why the bad copy is still there, if it is
+
+
 def load_kernel32():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateFileW.argtypes = [
@@ -562,6 +568,27 @@ def hash_from_disk(k32, path, size):
     return digest.hexdigest()
 
 
+def verify_copy(k32, destination, size, expected, where):
+    try:
+        actual = hash_from_disk(k32, destination, size)
+    except OSError as exc:
+        raise VerificationError(f"The copy could not be read back from {where}: {exc}") from exc
+    if actual != expected:
+        raise VerificationError(
+            f"What was read back from {where} does not match what was copied.\n"
+            "The disk, its cable or the memory may be faulty.")
+
+
+def describe_failed_verification(source, destination, error):
+    if error.delete_error:
+        outcome = (f"DO NOT USE the bad copy {destination}, which could not be deleted: "
+                   f"{error.delete_error}")
+    else:
+        outcome = f"The bad copy {destination} was deleted."
+    return (f"VERIFICATION FAILED for {source}\n{error}\n{outcome}\n"
+            "Files after it were not copied.")
+
+
 def copy_dates(source, destination):
     try:
         shutil.copystat(long_path(source), long_path(destination))
@@ -609,18 +636,23 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
                     writer.flush()
                     os.fsync(writer.fileno())
 
-                if digest and hash_from_disk(k32, destination, size) != digest.hexdigest():
-                    raise OSError("the hash of the copy does not match the original")
+                if digest:
+                    where = "the MFT" if target is None else (
+                        f"clusters {target}-{target + clusters - 1}")
+                    verify_copy(k32, destination, size, digest.hexdigest(), where)
                 with open_file(k32, destination) as handle:
                     if target is not None and not is_at(read_extents(k32, handle), target):
                         raise OSError("the copy did not stay in the gap")
-            except BaseException:
+            except BaseException as error:
                 try:
                     writer.close()
                     long_path(destination).unlink()
                 except OSError as exc:
-                    print(f"warning: cannot delete the incomplete copy {destination}: "
-                          f"{exc}", file=sys.stderr)
+                    if isinstance(error, VerificationError):
+                        error.delete_error = exc
+                    else:
+                        print(f"warning: cannot delete the incomplete copy {destination}: "
+                              f"{exc}", file=sys.stderr)
                 raise
     copy_dates(source, destination)  # last, because it can make the copy read-only
     return target, clusters, digest.hexdigest() if digest else None
@@ -1031,6 +1063,8 @@ def copy_entries(args, k32, cluster_size, entries, created):
                     target, clusters, digest = copy_file(
                         k32, volume, source, destination, gap, args.side, args.verify,
                     )
+            except VerificationError as exc:
+                raise Failure(describe_failed_verification(source, destination, exc)) from exc
             except OSError as exc:
                 raise Failure(f"cannot copy {source}: {exc}\nFiles after it were not "
                               "copied.") from exc
