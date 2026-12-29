@@ -41,7 +41,7 @@ jobs:
           GAPS_TEST_DRIVE: "T:"
 
       - name: Check the virtual disk for errors
-        run: chkdsk T:
+        run: "chkdsk T:"
 
       - name: List gaps on the system drive (read only)
-        run: uv run gaps.py C: --top 5
+        run: "uv run gaps.py C: --top 5"
