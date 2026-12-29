@@ -90,6 +90,63 @@ def test_is_at():
     assert not gaps.is_at([(0, 500, 10), (10, 511, 5)], 500)
 
 
+@pytest.mark.parametrize(("extents", "target", "expected"), [
+    # No overlap, so the order does not matter
+    ([(0, 500, 10)], 510, [(0, 10)]),
+    ([(0, 500, 10)], 490, [(0, 10)]),
+    ([(0, 500, 10), (10, 300, 5)], 600, [(0, 10), (10, 5)]),
+    # To the right, from the end; to the left, from the start
+    ([(0, 500, 10)], 504, [(8, 2), (4, 4), (0, 4)]),
+    ([(0, 500, 10)], 496, [(0, 4), (4, 4), (8, 2)]),
+    # In one piece, but listed as several extents
+    ([(0, 500, 3), (3, 503, 7)], 505, [(5, 5), (0, 5)]),
+    ([(0, 500, 10)], 500, []),
+])
+def test_order_moves(extents, target, expected):
+    assert list(gaps.order_moves(extents, target)) == expected
+
+
+@pytest.mark.parametrize("origin", ["left", "right"])
+def test_order_moves_only_uses_free_clusters(origin):
+    for size in range(1, 30):
+        for count in range(1, 30):
+            gap = (100, count)
+            start = 100 - size if origin == "left" else 100 + count
+            extents = [(0, start, size)]
+            target = gaps.slide_target(extents, gap, origin)
+            disk = {start + vcn: vcn for vcn in range(size)}
+            for vcn, length in gaps.order_moves(extents, target):
+                assert not any(target + vcn + i in disk for i in range(length))
+                for i in range(length):
+                    assert disk.pop(start + vcn + i) == vcn + i
+                    disk[target + vcn + i] = vcn + i
+            assert disk == {target + vcn: vcn for vcn in range(size)}
+
+
+def test_slide_target():
+    gap = (100, 50)
+    # Smaller and larger than the gap
+    assert gaps.slide_target([(0, 80, 20)], gap, "left") == 130
+    assert gaps.slide_target([(0, 150, 20)], gap, "right") == 100
+    assert gaps.slide_target([(0, 20, 80)], gap, "left") == 70
+    assert gaps.slide_target([(0, 150, 80)], gap, "right") == 100
+    # In several pieces, of which any can be next to the gap
+    assert gaps.slide_target([(0, 90, 10), (10, 500, 40)], gap, "left") == 100
+    with pytest.raises(gaps.Failure, match="several pieces and larger"):
+        gaps.slide_target([(0, 90, 10), (10, 500, 41)], gap, "left")
+    for origin in ("left", "right"):
+        with pytest.raises(gaps.Failure, match="has changed"):
+            gaps.slide_target([(0, 500, 10)], gap, origin)
+
+
+def test_parse_slide_args(capsys):
+    args = gaps.parse_slide_args(["C-1A2B-5K", "--from", "left"])
+    assert (args.gap, args.origin, args.dry_run) == (("C:", (59699, 200)), "left", False)
+    with pytest.raises(SystemExit):
+        gaps.parse_slide_args(["C-1A2B-5K"])
+    assert "--from" in capsys.readouterr().err
+
+
 def test_check_fit():
     gaps.check_fit("C:", (100, 50), 50, 4096)
     with pytest.raises(gaps.Failure, match=r"need 204\.00 KiB, .* has only 200\.00 KiB"):

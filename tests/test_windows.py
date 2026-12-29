@@ -268,6 +268,84 @@ def test_move_large_file(work):
     assert_at(path, start, 18000)
 
 
+@pytest.mark.parametrize("origin", ["left", "right"])
+@pytest.mark.parametrize("clusters", [200, 50, 7, 1])
+def test_slide(work, origin, clusters):
+    # The files next to the gap have 50 clusters, so they can be larger than it.
+    gap, start, end = work.make_gap(clusters)
+    left, right = work.dir / "left \u0416.bin", work.dir / "right.bin"
+    moved, other = (left, right) if origin == "left" else (right, left)
+    before = [fsutil_extents(path) for path in (moved, other)]
+    result = gaps("slide", gap, "--from", origin, "--dry-run")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "would move" in result.stdout
+    assert [fsutil_extents(path) for path in (moved, other)] == before
+
+    result = gaps("slide", gap, "--from", origin)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_at(moved, end - 50 if origin == "left" else start, 50)
+    assert fsutil_extents(other) == before[1]
+
+
+def test_slide_large_file(work):
+    # Both the file and the gap are larger than MOVE_CHUNK_CLUSTERS.
+    gap, start, end = work.make_gap(20000)
+    path = work.write("large.bin", 14000)
+    move(gap, path, "--side", "left")
+    for origin, lcn in ("left", end - 14000), ("right", start):
+        gap = gap_at(start + 14000 if origin == "left" else start)
+        assert int(gap["clusters"]) == 6000
+        result = gaps("slide", gap["id"], "--from", origin)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert_at(path, lcn, 14000)
+        run("fsutil", "volume", "flush", DRIVE)
+
+
+def test_slide_file_in_several_pieces(work):
+    gap, start, end = work.make_gap()
+    k32 = gaps_module.load_kernel32()
+
+    def put_first_piece_left(path):
+        with gaps_module.open_volume(k32, DRIVE) as volume, \
+                gaps_module.open_file(k32, path) as handle:
+            list(gaps_module.move_clusters(k32, volume, handle, 0, start, 10))
+        extents = fsutil_extents(path)
+        assert extents[0] == (0, start, 10)
+        assert len(extents) > 1
+        return gap_at(start + 10)["id"]
+
+    path = work.make_fragmented("small.bin")
+    result = gaps("slide", put_first_piece_left(path), "--from", "left")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert_at(path, end - 50, 50)
+    run("fsutil", "volume", "flush", DRIVE)
+
+    big = work.write("big.bin", 300)
+    gap = put_first_piece_left(big)
+    before = fsutil_extents(big)
+    assert_refused("several pieces and larger", gap, "--from", "left", command="slide")
+    assert fsutil_extents(big) == before
+
+
+def test_slide_refusals(work):
+    old, start, _ = work.make_gap()
+    move(old, work.write("a.bin", 5), "--side", "right")
+    assert_refused("has changed size", old, "--from", "left", command="slide")
+    last = list_gaps()[-1]
+    assert last["right_file"] == "(end of volume)"
+    assert_refused("no file to move", last["id"], "--from", "right", command="slide")
+
+    compressed = work.dir / "compressed.bin"
+    compressed.write_bytes(os.urandom(CLUSTER * 16))
+    move(gap_at(start)["id"], compressed, "--side", "left")
+    assert run("compact", "/c", str(compressed)).returncode == 0
+    run("fsutil", "volume", "flush", DRIVE)
+    lcn = max(lcn + clusters for _, lcn, clusters in fsutil_extents(compressed))
+    before = fsutil_extents(compressed)
+    assert_refused("compressed or sparse", gap_at(lcn)["id"], "--from", "left", command="slide")
+    assert fsutil_extents(compressed) == before
+
+
 def test_move_folder(work):
     gap, start, _ = work.make_gap()
     folder = work.dir / "folder"

@@ -37,6 +37,19 @@ Only the location on the disk changes; the files keep their paths. Links inside
 the folder are skipped, and so are files so small that Windows stores them in the
 MFT. If the folder contains a compressed or sparse file, nothing is moved.
 
+To move the file next to a gap to the other end of the gap, name the side that the
+file is on instead of the file:
+
+```
+uv run gaps.py slide C-1A2B-5K --from left --dry-run
+uv run gaps.py slide C-1A2B-5K --from left
+```
+
+With `--from left`, the file before the gap moves right until it touches the file after
+the gap; `--from right` does the opposite. The free space ends up on the other side of
+the file. The file can be larger than the gap, unless it is in several pieces. A very
+large file next to a tiny gap takes long, because it moves in steps the size of the gap.
+
 To copy files from another drive into the gap, name the folder they should
 appear in. `--verify` reads each copy back from the disk and compares its SHA-256
 hash with the original:
