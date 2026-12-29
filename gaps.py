@@ -74,8 +74,8 @@ LOOKUP_CLUSTERS_PER_CALL = 4096
 LOOKUP_BUFFER_BYTES = 4 * 1024 * 1024  # too small means doing the work twice
 LOOKUP_BUFFER_LIMIT = 512 * 1024 * 1024
 
-# Files are moved in pieces so that Ctrl+C works during large moves.
-MOVE_CHUNK_CLUSTERS = 16384
+# Files are moved in pieces, for progress and so that Ctrl+C works.
+MOVE_CHUNK_CLUSTERS = 4096
 COPY_CHUNK_BYTES = 4 * 1024 * 1024
 PROGRESS_INTERVAL = 0.25  # seconds
 
@@ -388,84 +388,6 @@ def take_space(gap, size, side):
     return start + count - size, (start, count - size)
 
 
-def move_clusters(k32, volume, handle, vcn, lcn, count):
-    """Move part of an open file to free clusters starting at lcn."""
-    while count:
-        piece = min(count, MOVE_CHUNK_CLUSTERS)
-        data = MoveFileData(handle, vcn, lcn, piece)
-        error, _ = device_control(k32, volume, FSCTL_MOVE_FILE, data)
-        if error:
-            raise ctypes.WinError(error)
-        vcn += piece
-        lcn += piece
-        count -= piece
-
-
-def is_at(extents, target):
-    """Tell whether a file occupies consecutive clusters starting at target."""
-    return all(lcn == target + vcn for vcn, lcn, _ in extents)
-
-
-def move_file(k32, volume, path, size, target):
-    """Move a whole file to consecutive clusters starting at target."""
-    with open_file(k32, path) as handle:
-        extents = read_extents(k32, handle)
-        if any(lcn < 0 for _, lcn, _ in extents) or sum(e[2] for e in extents) != size:
-            raise OSError("the file changed in the meantime")
-        for vcn, _, count in extents:
-            move_clusters(k32, volume, handle, vcn, target + vcn, count)
-        if not is_at(read_extents(k32, handle), target):
-            raise OSError("the file did not end up in one piece in the gap")
-
-
-def move_out_of_the_way(k32, volume, handle, extents, start, end):
-    """Move the parts of a file that lie in clusters start to end elsewhere."""
-    free = []
-    for lcn, count in scan_volume(k32, volume)[0]:
-        for first, last in (lcn, min(lcn + count, start)), (max(lcn, end), lcn + count):
-            if first < last:
-                free.append((last - first, first))
-    free.sort()
-    for vcn, lcn, count in extents:
-        first, last = max(lcn, start), min(lcn + count, end)
-        while first < last:
-            if not free:
-                raise OSError("there is not enough free space outside the gap to "
-                              "arrange the file")
-            space, target = free.pop()
-            piece = min(space, last - first)
-            move_clusters(k32, volume, handle, vcn + first - lcn, target, piece)
-            if space > piece:
-                free.append((space - piece, target + piece))
-            first += piece
-
-
-def place_new_file(k32, volume, path, size, target):
-    """Like move_file, for a file that may itself occupy part of the target.
-
-    Windows chooses where a new file goes, which can be inside the gap.
-    """
-    with open_file(k32, path) as handle:
-        extents = read_extents(k32, handle)
-        if is_at(extents, target):
-            return
-        if any(lcn < target + size and lcn + count > target for _, lcn, count in extents):
-            move_out_of_the_way(k32, volume, handle, extents, target, target + size)
-    move_file(k32, volume, path, size, target)
-
-
-def set_file_size(k32, file, size):
-    """Extend an open file, which allocates its clusters without writing them."""
-    import msvcrt  # only exists on Windows
-
-    data = ctypes.c_longlong(size)
-    if not k32.SetFileInformationByHandle(
-        msvcrt.get_osfhandle(file.fileno()), FILE_END_OF_FILE_INFO,
-        ctypes.byref(data), ctypes.sizeof(data),
-    ):
-        raise ctypes.WinError(ctypes.get_last_error())
-
-
 class Progress:
     """A progress line on stderr that is updated in place and finally removed.
 
@@ -504,6 +426,94 @@ class Progress:
         self.show(f"{self.label} {done * 100 // max(self.total, 1):3}%  {format_size(done)} of "
                   f"{format_size(self.total)}  {format_size(int(speed))}/s  "
                   f"{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02} left")
+
+
+def move_clusters(k32, volume, handle, vcn, lcn, count):
+    """Move part of an open file to free clusters starting at lcn.
+
+    Yields the size of each piece in clusters after moving it.
+    """
+    while count:
+        piece = min(count, MOVE_CHUNK_CLUSTERS)
+        data = MoveFileData(handle, vcn, lcn, piece)
+        error, _ = device_control(k32, volume, FSCTL_MOVE_FILE, data)
+        if error:
+            raise ctypes.WinError(error)
+        vcn += piece
+        lcn += piece
+        count -= piece
+        yield piece
+
+
+def is_at(extents, target):
+    """Tell whether a file occupies consecutive clusters starting at target."""
+    return all(lcn == target + vcn for vcn, lcn, _ in extents)
+
+
+def move_file(k32, volume, path, size, target, label="moving"):
+    """Move a whole file to consecutive clusters starting at target."""
+    cluster_size = get_cluster_size(k32, os.path.splitdrive(path)[0])
+    done = 0
+    with open_file(k32, path) as handle, \
+            Progress(label, size * cluster_size) as progress:
+        extents = read_extents(k32, handle)
+        if any(lcn < 0 for _, lcn, _ in extents) or sum(e[2] for e in extents) != size:
+            raise OSError("the file changed in the meantime")
+        for vcn, _, count in extents:
+            for piece in move_clusters(k32, volume, handle, vcn, target + vcn, count):
+                done += piece
+                progress.update(done * cluster_size)
+        if not is_at(read_extents(k32, handle), target):
+            raise OSError("the file did not end up in one piece in the gap")
+
+
+def move_out_of_the_way(k32, volume, handle, extents, start, end):
+    """Move the parts of a file that lie in clusters start to end elsewhere."""
+    free = []
+    for lcn, count in scan_volume(k32, volume)[0]:
+        for first, last in (lcn, min(lcn + count, start)), (max(lcn, end), lcn + count):
+            if first < last:
+                free.append((last - first, first))
+    free.sort()
+    for vcn, lcn, count in extents:
+        first, last = max(lcn, start), min(lcn + count, end)
+        while first < last:
+            if not free:
+                raise OSError("there is not enough free space outside the gap to "
+                              "arrange the file")
+            space, target = free.pop()
+            piece = min(space, last - first)
+            for _ in move_clusters(k32, volume, handle, vcn + first - lcn, target, piece):
+                pass
+            if space > piece:
+                free.append((space - piece, target + piece))
+            first += piece
+
+
+def place_new_file(k32, volume, path, size, target):
+    """Like move_file, for a file that may itself occupy part of the target.
+
+    Windows chooses where a new file goes, which can be inside the gap.
+    """
+    with open_file(k32, path) as handle:
+        extents = read_extents(k32, handle)
+        if is_at(extents, target):
+            return
+        if any(lcn < target + size and lcn + count > target for _, lcn, count in extents):
+            move_out_of_the_way(k32, volume, handle, extents, target, target + size)
+    move_file(k32, volume, path, size, target, label="reserving space")
+
+
+def set_file_size(k32, file, size):
+    """Extend an open file, which allocates its clusters without writing them."""
+    import msvcrt  # only exists on Windows
+
+    data = ctypes.c_longlong(size)
+    if not k32.SetFileInformationByHandle(
+        msvcrt.get_osfhandle(file.fileno()), FILE_END_OF_FILE_INFO,
+        ctypes.byref(data), ctypes.sizeof(data),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 def hash_from_disk(k32, path, size):
@@ -836,6 +846,7 @@ def run_move(args):
     for path, size in zip(paths, sizes):
         target, gap = take_space(gap, size, args.side)
         if not args.dry_run:
+            print(f"moving {path} ({format_size(size * cluster_size)})...", flush=True)
             try:
                 with open_volume(k32, drive) as volume:
                     move_file(k32, volume, path, size, target)
@@ -843,8 +854,7 @@ def run_move(args):
                 raise Failure(f"cannot move {path}: {exc}\nIts contents are intact, but it "
                               "may have been moved partly. Files after it were not "
                               "moved.") from exc
-        print(f"{'would move' if args.dry_run else 'moved'} {path} "
-              f"({format_size(size * cluster_size)}) to clusters "
+        print(f"{'would move' if args.dry_run else 'moved'} {path} to clusters "
               f"{target}-{target + size - 1}", flush=True)
 
 
