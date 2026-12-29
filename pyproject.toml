@@ -1,0 +1,7 @@
+[project]
+name = "defrag"
+version = "0.1.0"
+description = "List the free-space gaps on a Windows volume"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
