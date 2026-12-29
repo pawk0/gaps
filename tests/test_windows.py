@@ -185,12 +185,71 @@ class WindowsVolumeTest(unittest.TestCase):
         self.assertEqual(len(list(folder.iterdir())), 300)
         self.assertFalse([g for g in self.list_gaps() if int(g["start_cluster"]) == start])
 
+    def test_move_folder_with_files(self):
+        gap, start, end = self.make_gap()
+        outside = self.dir / "outside"
+        outside.mkdir()
+        untouched = self.write("outside/untouched.bin", 5)
+        before = fsutil_extents(untouched)
+        folder = self.dir / "folder"
+        (folder / "a" / "deep").mkdir(parents=True)
+        deep = self.write("folder/a/deep/er.bin", 7)
+        one = self.write("folder/a/one.bin", 10)
+        last = self.write("folder/z.bin", 20)
+        first = self.make_fragmented("b.bin")
+        first = first.rename(folder / "b.bin")
+        self.hashes[first] = self.hashes.pop(self.dir / "b.bin")
+        (folder / "tiny.txt").write_text("x")
+        (folder / "a" / "hard link.bin").hardlink_to(last)
+        link = folder / "link"
+        self.assertEqual(run("cmd", "/c", "mklink", "/J", str(link), str(outside)).returncode, 0)
+
+        def check_layout(result, position):
+            """Check the files and return the clusters taken by everything."""
+            self.assertIn("skipping 1 files", result.stdout)
+            self.assertRegex(result.stdout, r"skipping .*link, which is a link")
+            used = 0
+            # Files come before subfolders, each folder's index before its files.
+            for path in (folder, first, last, folder / "a", one, folder / "a/deep", deep):
+                size = sum(clusters for _, _, clusters in fsutil_extents(path))
+                if size:
+                    self.assert_at(path, position(used, size), size)
+                used += size
+            self.assertGreaterEqual(used, 87)
+            self.assertEqual(fsutil_extents(untouched), before)
+            return used
+
+        old = fsutil_extents(first)
+        self.move(gap, folder, "--side", "left", "--dry-run")
+        self.assertEqual(fsutil_extents(first), old)
+        # The file is also in the folder, but is only moved once.
+        result = self.move(gap, folder, deep, "--side", "left")
+        used = check_layout(result, lambda done, size: start + done)
+
+        # Again, from the left side of the gap to the right side of what is left
+        gap = self.gap_at(start + used)["id"]
+        result = self.move(gap, folder, "--side", "right")
+        check_layout(result, lambda done, size: end - done - size)
+
+        compressed = folder / "a" / "compressed.bin"
+        compressed.write_bytes(b"abcd" * CLUSTER * 16)
+        self.assertEqual(run("compact", "/c", str(compressed)).returncode, 0)
+        run("fsutil", "volume", "flush", DRIVE)
+        old = fsutil_extents(first)
+        listed = max(self.list_gaps(), key=lambda gap: int(gap["clusters"]))["id"]
+        self.assert_refused("compressed.bin is compressed", listed, folder, "--side", "left")
+        self.assertEqual(fsutil_extents(first), old)
+
     def test_refusals(self):
         gap, _, _ = self.make_gap()
         self.assert_refused("has only", gap, self.write("big.bin", 201), "--side", "left")
         tiny = self.dir / "tiny.txt"
         tiny.write_text("x")
         self.assert_refused("no clusters", gap, tiny, "--side", "left")
+        (self.dir / "small").mkdir()
+        (self.dir / "small" / "tiny.txt").write_text("x")
+        self.assert_refused("no clusters", gap, self.dir / "small", "--side", "left")
+        self.assert_refused("whole drive", gap, f"{DRIVE}\\", "--side", "left")
         self.assert_refused("is not on", gap, SCRIPT, "--side", "left")
         self.assert_refused("cannot read", gap, self.dir / "missing", "--side", "left")
         self.assert_refused("no gap", f"{DRIVE[0]}-0-1", self.write("a.bin", 5), "--side", "left")

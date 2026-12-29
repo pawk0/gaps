@@ -363,7 +363,10 @@ def read_extents(k32, handle):
 
 
 def count_movable_clusters(k32, path):
-    """Return the size of a file in clusters, or raise Failure if unsuitable."""
+    """Return the size of a file in clusters, or raise Failure if unsuitable.
+
+    It is 0 if the file is empty or small enough to be stored in the MFT.
+    """
     attributes = long_path(path).stat().st_file_attributes
     with open_file(k32, path) as handle:
         extents = read_extents(k32, handle)
@@ -375,9 +378,6 @@ def count_movable_clusters(k32, path):
         attributes & special and not attributes & stat.FILE_ATTRIBUTE_DIRECTORY
     ):
         raise Failure(f"{path} is compressed or sparse, which is not supported")
-    if not extents:
-        raise Failure(f"{path} has no clusters of its own to move "
-                      "(it is empty or small enough to be stored in the MFT)")
     return sum(count for _, _, count in extents)
 
 
@@ -731,12 +731,13 @@ def add_gap_arguments(parser, verb, file_help):
 def parse_move_args(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} move",
-        description="Move files into a gap, against one of its sides. Each file ends "
-                    "up in one piece. Only the location on the disk changes, not the "
-                    "folder or the contents. Run from an elevated (Administrator) "
-                    "prompt.",
+        description="Move files, or folders with everything in them, into a gap, "
+                    "against one of its sides. Each file ends up in one piece. Only "
+                    "the location on the disk changes, not the path or the contents. "
+                    "Links inside folders are skipped. Run from an elevated "
+                    "(Administrator) prompt.",
     )
-    add_gap_arguments(parser, "move", "file or folder index to move")
+    add_gap_arguments(parser, "move", "file or folder to move")
     return parser.parse_args(argv)
 
 
@@ -867,6 +868,73 @@ def check_fit(drive, gap, needed, cluster_size):
                       f"{format_size(gap[1] * cluster_size)}")
 
 
+def is_link(info):
+    return bool(info.st_reparse_tag & REPARSE_TAG_NAME_SURROGATE)
+
+
+def walk(path):
+    """Return [(path, lstat result), ...] for a file or a whole folder.
+
+    Folders come before their contents. The files in a folder come before its
+    subfolders, so that they end up next to each other. Links are not followed.
+    """
+    try:
+        info = long_path(path).lstat()
+        if is_link(info) or stat.S_ISREG(info.st_mode):
+            return [(path, info)]
+        if not stat.S_ISDIR(info.st_mode):
+            raise Failure(f"{path} is not a file or folder")
+        names = sorted(entry.name for entry in long_path(path).iterdir())
+    except OSError as exc:
+        raise Failure(f"cannot read {path}: {exc}") from exc
+    trees = [walk(path / name) for name in names]
+    trees.sort(key=lambda tree: stat.S_ISDIR(tree[0][1].st_mode))
+    return [(path, info), *(entry for tree in trees for entry in tree)]
+
+
+def refuse_whole_drive(path):
+    if not path.name:
+        raise Failure(f"{path} is a whole drive; name the folders and files in it instead")
+
+
+def list_moves(k32, paths):
+    """Return [(path, description, clusters), ...] for files and whole folders."""
+    moves = []
+    seen = set()
+    small = 0
+    for path in paths:
+        refuse_whole_drive(path)
+        movable = False
+        for entry, info in walk(path):
+            if is_link(info):
+                print(f"skipping {entry}, which is a link to another place")
+                continue
+            # The same file can be found twice, through hard links or because both
+            # it and its folder were named. The ID is 0 if it could not be read.
+            key = info.st_ino or entry
+            if key in seen:
+                movable = True
+                continue
+            seen.add(key)
+            try:
+                clusters = count_movable_clusters(k32, entry)
+            except OSError as exc:
+                raise Failure(f"cannot read {entry}: {exc}") from exc
+            is_folder = stat.S_ISDIR(info.st_mode)
+            if clusters:
+                moves.append((entry, f"the index of {entry}" if is_folder else entry, clusters))
+                movable = True
+            elif not is_folder:
+                small += 1
+        if not movable:
+            raise Failure(f"{path} has no clusters of its own to move "
+                          "(it is empty or small enough to be stored in the MFT)")
+    if small:
+        print(f"skipping {small} files without clusters of their own (empty or small "
+              "enough to be stored in the MFT)", flush=True)
+    return moves
+
+
 def run_move(args):
     drive, gap = args.gap
     paths = resolve_files(args.files)
@@ -876,68 +944,45 @@ def run_move(args):
                           f"{format_gap_id(drive, gap)} is")
     k32, cluster_size = find_gap(drive, gap)
 
-    sizes = []
-    for path in paths:
-        try:
-            sizes.append(count_movable_clusters(k32, path))
-        except OSError as exc:
-            raise Failure(f"cannot read {path}: {exc}") from exc
-    check_fit(drive, gap, sum(sizes), cluster_size)
+    moves = list_moves(k32, paths)
+    check_fit(drive, gap, sum(clusters for _, _, clusters in moves), cluster_size)
 
-    for path, size in zip(paths, sizes):
+    for path, description, size in moves:
         target, gap = take_space(gap, size, args.side)
         if not args.dry_run:
-            print(f"moving {path} ({format_size(size * cluster_size)})...", flush=True)
+            print(f"moving {description} ({format_size(size * cluster_size)})...", flush=True)
             try:
                 with open_volume(k32, drive) as volume:
                     move_file(k32, volume, path, size, target)
             except OSError as exc:
-                raise Failure(f"cannot move {path}: {exc}\nIts contents are intact, but it "
-                              "may have been moved partly. Files after it were not "
-                              "moved.") from exc
-        print(f"{'would move' if args.dry_run else 'moved'} {path} to clusters "
+                raise Failure(f"cannot move {description}: {exc}\nIts contents are intact, "
+                              "but it may have been moved partly. Files after it were "
+                              "not moved.") from exc
+        print(f"{'would move' if args.dry_run else 'moved'} {description} to clusters "
               f"{target}-{target + size - 1}", flush=True)
 
 
-def list_tree(source, destination):
-    """Return [(source, destination, size), ...] for a file or a whole folder.
-
-    Folders have None as their size and come before their contents. The files in
-    a folder come before its subfolders, so that they end up next to each other.
-    """
-    try:
-        info = long_path(source).lstat()
-        if info.st_reparse_tag & REPARSE_TAG_NAME_SURROGATE:
-            raise Failure(f"{source} is a link to another place, which is not supported")
-        if stat.S_ISREG(info.st_mode):
-            return [(source, destination, info.st_size)]
-        if not stat.S_ISDIR(info.st_mode):
-            raise Failure(f"{source} is not a file or folder")
-        names = sorted(path.name for path in long_path(source).iterdir())
-    except OSError as exc:
-        raise Failure(f"cannot read {source}: {exc}") from exc
-    trees = [list_tree(source / name, destination / name) for name in names]
-    trees.sort(key=lambda tree: tree[0][2] is None)
-    return [(source, destination, None), *(entry for tree in trees for entry in tree)]
-
-
 def list_copies(sources, folder):
-    """Return the entries of list_tree for all sources, to be copied into folder."""
+    """Return [(source, destination, size), ...] for files and whole folders.
+
+    Folders have None as their size.
+    """
     entries = []
-    for source in sources:
-        if not source.name:
-            raise Failure(f"{source} is a whole drive; name the folders and files in it "
-                          "instead")
-        destination = folder / source.name
-        # Path.exists(follow_symlinks=False) needs Python 3.12.
-        if os.path.lexists(long_path(destination)):
-            raise Failure(f"{destination} already exists")
-        entries += list_tree(source, destination)
     seen = set()
-    for _, destination, _ in entries:
-        if destination in seen:
-            raise Failure(f"several of the files have the same name, {destination}")
-        seen.add(destination)
+    for source in sources:
+        refuse_whole_drive(source)
+        # Path.exists(follow_symlinks=False) needs Python 3.12.
+        if os.path.lexists(long_path(folder / source.name)):
+            raise Failure(f"{folder / source.name} already exists")
+        for path, info in walk(source):
+            if is_link(info):
+                raise Failure(f"{path} is a link to another place, which is not supported")
+            destination = folder / path.relative_to(source.parent)
+            if destination in seen:
+                raise Failure(f"several of the files have the same name, {destination}")
+            seen.add(destination)
+            size = None if stat.S_ISDIR(info.st_mode) else info.st_size
+            entries.append((path, destination, size))
     return entries
 
 
