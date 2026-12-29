@@ -45,6 +45,9 @@ hash with the original:
 uv run gaps.py copy C-1A2B-5K D:\file.iso --to C:\isos --side left --verify
 ```
 
+If the hashes differ, or the copy cannot be read back, it stops with `VERIFICATION FAILED`
+and deletes that copy.
+
 Existing files are never overwritten, and incomplete copies are deleted.
 
 Name a folder to copy it with all its files and subfolders. This creates
