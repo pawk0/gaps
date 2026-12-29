@@ -2,8 +2,8 @@
 """List the free-space gaps on a Windows volume and move or copy files into them.
 
     gaps.py C:                                          list the gaps
-    gaps.py move C-1A2B C:\\a.iso --side left           move a file into a gap
-    gaps.py copy C-1A2B D:\\b.iso --to C:\\isos --side left --verify
+    gaps.py move C-1A2B-5K C:\\a.iso --side left        move a file into a gap
+    gaps.py copy C-1A2B-5K D:\\b.iso --to C:\\isos --side left --verify
                                                         copy a file into a gap
 
 Uses the Windows defragmentation API: gaps come from the volume's cluster
@@ -603,17 +603,22 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
     return target, clusters, digest.hexdigest() if verify else None
 
 
-def format_gap_id(drive, start):
-    """Return an ID such as "C-1A2B": the drive and first cluster in base 36.
-
-    It stays the same between runs for as long as the gap starts there.
-    """
+def format_base36(number):
     digits = ""
     while True:
-        start, digit = divmod(start, 36)
+        number, digit = divmod(number, 36)
         digits = BASE36[digit] + digits
-        if not start:
-            return f"{drive[0]}-{digits}"
+        if not number:
+            return digits
+
+
+def format_gap_id(drive, gap):
+    """Return an ID such as "C-1A2B-5K": drive, first cluster and length in base 36.
+
+    It stays the same between runs for as long as the gap starts and ends there.
+    """
+    start, count = gap
+    return f"{drive[0]}-{format_base36(start)}-{format_base36(count)}"
 
 
 def format_size(size):
@@ -632,10 +637,11 @@ def parse_drive(text):
 
 
 def parse_gap_id(text):
-    match = re.fullmatch(r"([A-Za-z])-([0-9A-Za-z]{1,12})", text)
+    """Return (drive, (start, count))."""
+    match = re.fullmatch(r"([A-Za-z])-([0-9A-Za-z]{1,12})-([0-9A-Za-z]{1,12})", text)
     if not match:
         raise argparse.ArgumentTypeError(f"not a gap ID: {text!r}")
-    return match.group(1).upper() + ":", int(match.group(2), 36)
+    return match.group(1).upper() + ":", (int(match.group(2), 36), int(match.group(3), 36))
 
 
 def parse_size(text):
@@ -683,7 +689,7 @@ def parse_list_args(argv):
 
 
 def add_gap_arguments(parser, verb, file_help):
-    parser.add_argument("gap", type=parse_gap_id, help="gap ID from the list, e.g. C-1A2B")
+    parser.add_argument("gap", type=parse_gap_id, help="gap ID from the list, e.g. C-1A2B-5K")
     parser.add_argument(
         "files", nargs="+", metavar="file",
         help=f"{file_help}; the first one touches the chosen side and each further "
@@ -741,14 +747,15 @@ def print_csv(drive, gaps, neighbours, cluster_size):
     for i, (start, count) in enumerate(gaps):
         left, right = neighbours[i] if neighbours else ("", "")
         writer.writerow([
-            format_gap_id(drive, start), start, count, count * cluster_size, left, right,
+            format_gap_id(drive, (start, count)), start, count, count * cluster_size,
+            left, right,
         ])
 
 
 def print_table(drive, gaps, neighbours, cluster_size):
-    print(f"{'ID':<10}  {'Start cluster':>15}  {'Clusters':>15}  {'Size':>12}")
+    print(f"{'ID':<16}  {'Start cluster':>15}  {'Clusters':>15}  {'Size':>12}")
     for i, (start, count) in enumerate(gaps):
-        print(f"{format_gap_id(drive, start):<10}  {start:>15}  {count:>15}  "
+        print(f"{format_gap_id(drive, (start, count)):<16}  {start:>15}  {count:>15}  "
               f"{format_size(count * cluster_size):>12}")
         if neighbours:
             print(f"    left:  {neighbours[i][0]}")
@@ -803,8 +810,8 @@ def resolve_files(files):
     return paths
 
 
-def find_gap(drive, gap_start):
-    """Return (kernel32, cluster size, gap) or raise Failure."""
+def find_gap(drive, gap):
+    """Check that a gap is still the same. Return (kernel32, cluster size)."""
     try:
         k32 = load_kernel32()
         cluster_size = get_cluster_size(k32, drive)
@@ -812,28 +819,31 @@ def find_gap(drive, gap_start):
             gaps, _ = scan_volume(k32, volume)
     except OSError as exc:
         raise drive_failure(drive, exc) from exc
-    for gap in gaps:
-        if gap[0] == gap_start:
-            return k32, cluster_size, gap
-    raise Failure(f"there is no gap {format_gap_id(drive, gap_start)} (any more); "
-                  "list the gaps again")
+    count = dict(gaps).get(gap[0])
+    if count is None:
+        raise Failure(f"there is no gap {format_gap_id(drive, gap)} (any more); "
+                      "list the gaps again")
+    if count != gap[1]:
+        raise Failure(f"gap {format_gap_id(drive, gap)} has changed size from "
+                      f"{gap[1]} to {count} clusters; list the gaps again")
+    return k32, cluster_size
 
 
 def check_fit(drive, gap, needed, cluster_size):
     if needed > gap[1]:
         raise Failure(f"the files need {format_size(needed * cluster_size)}, but gap "
-                      f"{format_gap_id(drive, gap[0])} has only "
+                      f"{format_gap_id(drive, gap)} has only "
                       f"{format_size(gap[1] * cluster_size)}")
 
 
 def run_move(args):
-    drive, gap_start = args.gap
+    drive, gap = args.gap
     paths = resolve_files(args.files)
     for path in paths:
         if os.path.splitdrive(path)[0].upper() != drive:
             raise Failure(f"{path} is not on {drive}, where gap "
-                          f"{format_gap_id(drive, gap_start)} is")
-    k32, cluster_size, gap = find_gap(drive, gap_start)
+                          f"{format_gap_id(drive, gap)} is")
+    k32, cluster_size = find_gap(drive, gap)
 
     sizes = []
     for path in paths:
@@ -859,12 +869,12 @@ def run_move(args):
 
 
 def run_copy(args):
-    drive, gap_start = args.gap
+    drive, gap = args.gap
     sources = resolve_files(args.files)
     folder = os.path.realpath(args.to)
     if os.path.splitdrive(folder)[0].upper() != drive:
         raise Failure(f"{folder} is not on {drive}, where gap "
-                      f"{format_gap_id(drive, gap_start)} is")
+                      f"{format_gap_id(drive, gap)} is")
     try:
         attributes = os.stat(long_path(folder)).st_file_attributes
     except OSError as exc:
@@ -889,7 +899,7 @@ def run_copy(args):
             raise Failure(f"{destination} already exists")
         sizes.append(info.st_size)
 
-    k32, cluster_size, gap = find_gap(drive, gap_start)
+    k32, cluster_size = find_gap(drive, gap)
     needed = [-(-size // cluster_size) for size in sizes]
     check_fit(drive, gap, sum(needed), cluster_size)
 
