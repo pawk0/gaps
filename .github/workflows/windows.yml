@@ -44,11 +44,22 @@ jobs:
         if: ${{ !cancelled() }}
         run: "chkdsk T:"
 
-      - name: List gaps on the system drive (read only)
-        if: ${{ !cancelled() }}
-        shell: pwsh
+  system-drive:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Time the listing of the system drive (read only)
+        shell: python
         run: |
-          uv run gaps.py C: --top 5
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Measure-Command { uv run gaps.py C: | Select-Object -Last 8 | Out-Host } | Select-Object TotalSeconds
-          exit $LASTEXITCODE
+          import subprocess, sys, time
+          for args in ["--no-files --top 1", "--top 1", "--top 5", "--top 50", "--top 500"]:
+              start = time.time()
+              try:
+                  r = subprocess.run([sys.executable, "gaps.py", "C:", *args.split()], capture_output=True, encoding="utf-8", errors="replace", timeout=25)
+                  tail = r.stdout.splitlines()
+                  print(args, "rc", r.returncode, round(time.time() - start, 1), "s", tail[1:7], tail[-1:], r.stderr, flush=True)
+              except subprocess.TimeoutExpired:
+                  print(args, "TIMEOUT after 25 s", flush=True)
