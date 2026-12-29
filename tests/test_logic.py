@@ -1,0 +1,263 @@
+"""Tests the parts of gaps.py that do not call Windows, so they run anywhere."""
+
+import argparse
+import csv
+import io
+import random
+import re
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+import gaps
+
+
+def bitmap(bits):
+    """Turn a drawing such as "##..####" into a bitmap; # is a cluster in use."""
+    bits = bits.ljust(-(-len(bits) // 8) * 8, ".")  # padding bits look free
+    return bytes(
+        sum(1 << i for i, bit in enumerate(bits[start:start + 8]) if bit == "#")
+        for start in range(0, len(bits), 8)
+    )
+
+
+def find_gaps(*drawings):
+    """Find the gaps in a volume whose bitmap is read in the given pieces."""
+    pieces = []
+    lcn = 0
+    for drawing in drawings:
+        pieces.append((lcn, len(drawing), bitmap(drawing)))
+        lcn += len(drawing)
+    return list(gaps.find_gaps(pieces))
+
+
+@pytest.mark.parametrize(("drawings", "expected"), [
+    ([], []),
+    (["########"], []),
+    (["........"], [(0, 8)]),
+    # The first cluster is the least significant bit.
+    ([".#######"], [(0, 1)]),
+    (["#######."], [(7, 1)]),
+    (["#.#..#.#"], [(1, 1), (3, 2), (6, 1)]),
+    # Across bytes, with and without whole free bytes in between
+    (["######..", "..######"], [(6, 4)]),
+    (["######....######"], [(6, 4)]),
+    (["#######.................#######"], [(7, 17)]),
+    # Across pieces, and separate gaps on both sides of a border
+    (["########........", "........########"], [(8, 16)]),
+    (["#######.", "........", ".#######"], [(7, 10)]),
+    (["......##", "##......"], [(0, 6), (10, 6)]),
+    (["........", "########", "........"], [(0, 8), (16, 8)]),
+    # The bits after the last cluster are not free space.
+    (["###"], []),
+    (["########", "#.."], [(9, 2)]),
+    (["..........."], [(0, 11)]),
+])
+def test_find_gaps(drawings, expected):
+    assert find_gaps(*drawings) == expected
+
+
+def test_find_gaps_in_random_bitmaps():
+    rng = random.Random(0)
+    for _ in range(500):
+        # Long runs, so that there are completely free and used bytes too
+        drawing = "".join(
+            rng.choice("#.") * rng.randint(1, 30) for _ in range(rng.randint(1, 20))
+        )
+        # Pieces start at whole bytes.
+        cut = rng.randrange(0, len(drawing), 8)
+        expected = [(m.start(), len(m.group())) for m in re.finditer(r"\.+", drawing)]
+        assert find_gaps(drawing[:cut], drawing[cut:]) == expected, (drawing, cut)
+
+
+def test_take_space():
+    gap = (100, 50)
+    target, rest = gaps.take_space(gap, 20, "left")
+    assert (target, rest) == (100, (120, 30))
+    assert gaps.take_space(rest, 30, "left") == (120, (150, 0))
+
+    target, rest = gaps.take_space(gap, 20, "right")
+    assert (target, rest) == (130, (100, 30))
+    assert gaps.take_space(rest, 30, "right") == (100, (100, 0))
+
+
+def test_is_at():
+    assert gaps.is_at([(0, 500, 10)], 500)
+    assert not gaps.is_at([(0, 500, 10)], 501)
+    # Windows can list a file in several extents that follow each other.
+    assert gaps.is_at([(0, 500, 10), (10, 510, 5)], 500)
+    assert not gaps.is_at([(0, 500, 10), (10, 511, 5)], 500)
+
+
+def test_check_fit():
+    gaps.check_fit("C:", (100, 50), 50, 4096)
+    with pytest.raises(gaps.Failure, match=r"need 204\.00 KiB, .* has only 200\.00 KiB"):
+        gaps.check_fit("C:", (100, 50), 51, 4096)
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    (r"\dir\a.txt::$DATA", r"C:\dir\a.txt"),
+    (r"\dir\a.txt:stream:$DATA", r"C:\dir\a.txt:stream:$DATA"),
+    (r"\dir\a.exe:WofCompressedData:$DATA", r"C:\dir\a.exe"),
+    (r"\dir:$I30:$INDEX_ALLOCATION", r"C:\dir"),
+    ("no leading backslash", "no leading backslash"),
+])
+def test_clean_stream_name(name, expected):
+    assert gaps.clean_stream_name("C:", name) == expected
+
+
+@pytest.mark.parametrize(("gap", "text"), [
+    ((0, 1), "C-0-1"),
+    ((35, 36), "C-Z-10"),
+    ((59699, 200), "C-1A2B-5K"),
+    ((2**40, 2**32), "C-E13WU1OG-1Z141Z4"),
+])
+def test_gap_id(gap, text):
+    assert gaps.format_gap_id("C:", gap) == text
+    assert gaps.parse_gap_id(text) == ("C:", gap)
+    assert gaps.parse_gap_id(text.lower()) == ("C:", gap)
+
+
+@pytest.mark.parametrize("text", ["C", "C-1", "C-1-", "C:-1-2", "1-1-2", "C-1-2-3", "C-1_0-2"])
+def test_invalid_gap_id(text):
+    with pytest.raises(argparse.ArgumentTypeError, match="not a gap ID"):
+        gaps.parse_gap_id(text)
+
+
+@pytest.mark.parametrize("text", ["C", "c", "C:", "c:\\", "C:/"])
+def test_parse_drive(text):
+    assert gaps.parse_drive(text) == "C:"
+
+
+@pytest.mark.parametrize("text", ["", "CC", "1:", "C:\\dir", "\\\\server\\share"])
+def test_invalid_drive(text):
+    with pytest.raises(argparse.ArgumentTypeError, match="not a drive letter"):
+        gaps.parse_drive(text)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("0", 0),
+    ("512", 512),
+    ("512B", 512),
+    ("64K", 64 * 1024),
+    ("64kb", 64 * 1024),
+    ("1.5 MiB", 3 * 512 * 1024),
+    ("1G", 1024**3),
+    ("2T", 2 * 1024**4),
+])
+def test_parse_size(text, expected):
+    assert gaps.parse_size(text) == expected
+
+
+@pytest.mark.parametrize("text", ["", "K", "-1", "1X", "1KK", "1.", "\u0661"])
+def test_invalid_size(text):
+    with pytest.raises(argparse.ArgumentTypeError, match="not a size"):
+        gaps.parse_size(text)
+
+
+def test_parse_count():
+    assert gaps.parse_count("10") == 10
+    for text in ("", "0", "-1", "1.5", "\u0661"):
+        with pytest.raises(argparse.ArgumentTypeError, match="not a positive whole number"):
+            gaps.parse_count(text)
+
+
+@pytest.mark.parametrize(("size", "expected"), [
+    (0, "0 B"),
+    (1023, "1023 B"),
+    (1024, "1.00 KiB"),
+    (1536, "1.50 KiB"),
+    (1024**2, "1.00 MiB"),
+    (1024**5, "1.00 PiB"),
+    (1024**6, "1024.00 PiB"),  # there is no larger unit
+])
+def test_format_size(size, expected):
+    assert gaps.format_size(size) == expected
+
+
+GAPS = [(59699, 200), (0, 1)]
+NEIGHBOURS = [(r'C:\a, "b".txt', "C:\\\u0416.txt"), ("(start of volume)", "(unknown)")]
+
+
+def test_print_csv(capsys):
+    gaps.print_csv("C:", GAPS, NEIGHBOURS, 4096)
+    assert list(csv.reader(io.StringIO(capsys.readouterr().out))) == [
+        ["id", "start_cluster", "clusters", "size_bytes", "left_file", "right_file"],
+        ["C-1A2B-5K", "59699", "200", "819200", *NEIGHBOURS[0]],
+        ["C-0-1", "0", "1", "4096", *NEIGHBOURS[1]],
+    ]
+    gaps.print_csv("C:", GAPS[:1], None, 4096)
+    assert capsys.readouterr().out.endswith("\nC-1A2B-5K,59699,200,819200,,\n")
+
+
+def test_print_table(capsys):
+    gaps.print_table("C:", GAPS, NEIGHBOURS, 4096)
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split() for line in lines[1::3]] == [
+        ["C-1A2B-5K", "59699", "200", "800.00", "KiB"], ["C-0-1", "0", "1", "4.00", "KiB"],
+    ]
+    assert len({len(line) for line in (lines[0], *lines[1::3])}) == 1, "not aligned"
+    assert lines[2:4] == [f"    left:  {NEIGHBOURS[0][0]}", f"    right: {NEIGHBOURS[0][1]}"]
+    gaps.print_table("C:", GAPS, None, 4096)
+    assert len(capsys.readouterr().out.splitlines()) == 3
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock for gaps.py that only advances when a test changes its time."""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(gaps, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
+
+
+@pytest.fixture
+def set_terminal(monkeypatch):
+    """Return a function that sets the width of the terminal, or None for no terminal."""
+    def set_width(columns):
+        monkeypatch.setattr(sys.stderr, "isatty", lambda: columns is not None)
+        if columns:
+            monkeypatch.setenv("COLUMNS", str(columns))
+
+    return set_width
+
+
+def test_progress(capsys, clock, set_terminal):
+    set_terminal(200)
+    mib = 1024**2
+    with gaps.Progress("copying", 7300 * mib) as progress:
+        clock.now += gaps.PROGRESS_INTERVAL / 2
+        progress.update(mib)
+        assert capsys.readouterr().err == ""  # too early
+        clock.now = 110
+        progress.update(10 * mib)
+        line = "\rcopying   0%  10.00 MiB of 7.13 GiB  1.00 MiB/s  2:01:30 left"
+        assert capsys.readouterr().err == line
+        progress.show("done")
+        assert capsys.readouterr().err == "\rdone".ljust(len(line))
+    assert capsys.readouterr().err == "\r" + " " * (len(line) - 1) + "\r"
+
+
+def test_progress_does_not_wrap(capsys, clock, set_terminal):
+    set_terminal(20)
+    with gaps.Progress("copying", 100) as progress:
+        clock.now += 1
+        progress.update(50)
+        assert capsys.readouterr().err == "\rcopying  50%  50 B "
+
+
+@pytest.mark.parametrize("columns", [None, 80])
+def test_progress_shows_nothing(capsys, clock, set_terminal, columns):
+    """Without a terminal, or if the work is done right away."""
+    set_terminal(columns)
+    with gaps.Progress("copying", 100) as progress:
+        if columns is None:
+            clock.now += 1
+        progress.update(50)
+    assert capsys.readouterr().err == ""
+
+
+def test_refuses_other_systems(capsys, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert gaps.main(["C:"]) == 1
+    assert "only works on Windows" in capsys.readouterr().err
