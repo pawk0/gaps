@@ -36,3 +36,13 @@ Existing files are never overwritten, and incomplete copies are deleted.
 With several files, the first one touches the chosen side and each further one
 touches the one before it. Progress is shown for large files, unless the error
 output is redirected.
+
+## Development
+
+Check changes with [ruff](https://docs.astral.sh/ruff/) and
+[pyrefly](https://pyrefly.org/):
+
+```
+uv run --group lint ruff check
+uv run --group lint pyrefly check
+```

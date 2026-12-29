@@ -32,6 +32,7 @@ import sys
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
+from pathlib import Path
 
 GENERIC_READ = 0x80000000
 FILE_READ_ATTRIBUTES = 0x80
@@ -160,13 +161,14 @@ def open_volume(k32, drive):
 
 def long_path(path):
     """Allow an absolute path to be longer than 260 characters."""
-    return path if path.startswith("\\\\") else "\\\\?\\" + path
+    text = str(path)
+    return path if text.startswith("\\\\") else Path("\\\\?\\" + text)
 
 
 def open_file(k32, path):
     # Asking for attribute access only means files in use can be opened too.
     return open_handle(
-        k32, long_path(path), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_FLAG_BACKUP_SEMANTICS,
+        k32, str(long_path(path)), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_FLAG_BACKUP_SEMANTICS,
     )
 
 
@@ -359,7 +361,7 @@ def read_extents(k32, handle):
 
 def count_movable_clusters(k32, path):
     """Return the size of a file in clusters, or raise Failure if unsuitable."""
-    attributes = os.stat(long_path(path)).st_file_attributes
+    attributes = long_path(path).stat().st_file_attributes
     with open_file(k32, path) as handle:
         extents = read_extents(k32, handle)
     # These can only be moved in units of 16 clusters, holes included, so they
@@ -452,7 +454,7 @@ def is_at(extents, target):
 
 def move_file(k32, volume, path, size, target, label="moving"):
     """Move a whole file to consecutive clusters starting at target."""
-    cluster_size = get_cluster_size(k32, os.path.splitdrive(path)[0])
+    cluster_size = get_cluster_size(k32, path.drive)
     done = 0
     with open_file(k32, path) as handle, \
             Progress(label, size * cluster_size) as progress:
@@ -525,7 +527,7 @@ def hash_from_disk(k32, path, size):
     returned = wintypes.DWORD()
     done = 0
     with open_handle(
-        k32, long_path(path), GENERIC_READ, FILE_FLAG_NO_BUFFERING,
+        k32, str(long_path(path)), GENERIC_READ, FILE_FLAG_NO_BUFFERING,
     ) as handle, Progress("verifying", size) as progress:
         while True:
             if not k32.ReadFile(
@@ -551,9 +553,9 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
     file is so small that Windows stores it in the MFT.
     """
     digest = hashlib.sha256() if verify else None
-    with open(long_path(source), "rb") as reader:
+    with long_path(source).open("rb") as reader:
         size = os.fstat(reader.fileno()).st_size
-        with open(long_path(destination), "xb") as writer:
+        with long_path(destination).open("xb") as writer:
             try:
                 set_file_size(k32, writer, size)
                 with open_file(k32, destination) as handle:
@@ -572,7 +574,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
                         if copied > size:
                             break
                         writer.write(chunk)
-                        if verify:
+                        if digest:
                             digest.update(chunk)
                         progress.update(copied)
                     if copied != size:
@@ -582,7 +584,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
                     writer.flush()
                     os.fsync(writer.fileno())
 
-                if verify and hash_from_disk(k32, destination, size) != digest.hexdigest():
+                if digest and hash_from_disk(k32, destination, size) != digest.hexdigest():
                     raise OSError("the hash of the copy does not match the original")
                 with open_file(k32, destination) as handle:
                     if target is not None and not is_at(read_extents(k32, handle), target):
@@ -590,7 +592,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
             except BaseException:
                 try:
                     writer.close()
-                    os.unlink(long_path(destination))
+                    long_path(destination).unlink()
                 except OSError as exc:
                     print(f"warning: cannot delete the incomplete copy {destination}: "
                           f"{exc}", file=sys.stderr)
@@ -600,7 +602,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
         shutil.copystat(long_path(source), long_path(destination))
     except OSError as exc:
         print(f"warning: cannot copy the dates of {source}: {exc}", file=sys.stderr)
-    return target, clusters, digest.hexdigest() if verify else None
+    return target, clusters, digest.hexdigest() if digest else None
 
 
 def format_gap_id(drive, start):
@@ -639,14 +641,14 @@ def parse_gap_id(text):
 
 
 def parse_size(text):
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?", text, re.I | re.A)
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?", text, re.IGNORECASE | re.ASCII)
     if not match:
         raise argparse.ArgumentTypeError(f"not a size: {text!r} (try 64K, 10M, 1G)")
     return int(float(match.group(1)) * 1024 ** " KMGT".index(match.group(2).upper() or " "))
 
 
 def parse_count(text):
-    if not re.fullmatch(r"\d+", text, re.A) or int(text) < 1:
+    if not re.fullmatch(r"\d+", text, re.ASCII) or int(text) < 1:
         raise argparse.ArgumentTypeError(f"not a positive whole number: {text!r}")
     return int(text)
 
@@ -685,7 +687,7 @@ def parse_list_args(argv):
 def add_gap_arguments(parser, verb, file_help):
     parser.add_argument("gap", type=parse_gap_id, help="gap ID from the list, e.g. C-1A2B")
     parser.add_argument(
-        "files", nargs="+", metavar="file",
+        "files", nargs="+", type=Path, metavar="file",
         help=f"{file_help}; the first one touches the chosen side and each further "
              "one touches the one before it",
     )
@@ -701,7 +703,7 @@ def add_gap_arguments(parser, verb, file_help):
 
 def parse_move_args(argv):
     parser = argparse.ArgumentParser(
-        prog=f"{os.path.basename(sys.argv[0])} move",
+        prog=f"{Path(sys.argv[0]).name} move",
         description="Move files into a gap, against one of its sides. Each file ends "
                     "up in one piece. Only the location on the disk changes, not the "
                     "folder or the contents. Run from an elevated (Administrator) "
@@ -713,7 +715,7 @@ def parse_move_args(argv):
 
 def parse_copy_args(argv):
     parser = argparse.ArgumentParser(
-        prog=f"{os.path.basename(sys.argv[0])} copy",
+        prog=f"{Path(sys.argv[0]).name} copy",
         description="Copy files, usually from another drive, into a gap, against one "
                     "of its sides. Each copy ends up in one piece. Existing files are "
                     "never overwritten and incomplete copies are deleted. Dates are "
@@ -722,7 +724,7 @@ def parse_copy_args(argv):
     )
     add_gap_arguments(parser, "copy", "file to copy")
     parser.add_argument(
-        "-t", "--to", required=True, metavar="FOLDER",
+        "-t", "--to", required=True, type=Path, metavar="FOLDER",
         help="existing folder for the copies, on the same drive as the gap",
     )
     parser.add_argument(
@@ -796,9 +798,16 @@ def run_list(args):
           f"largest {format_size(largest)}, cluster size {format_size(cluster_size)}")
 
 
+def resolve_path(path):
+    try:
+        return path.resolve()
+    except RuntimeError as exc:  # a loop of links, before Python 3.13
+        raise Failure(f"cannot read {path}: {exc}") from exc
+
+
 def resolve_files(files):
-    paths = [os.path.realpath(path) for path in files]
-    if len({os.path.normcase(path) for path in paths}) < len(paths):
+    paths = [resolve_path(path) for path in files]
+    if len(set(paths)) < len(paths):
         raise Failure("the same file is listed more than once")
     return paths
 
@@ -830,7 +839,7 @@ def run_move(args):
     drive, gap_start = args.gap
     paths = resolve_files(args.files)
     for path in paths:
-        if os.path.splitdrive(path)[0].upper() != drive:
+        if path.drive.upper() != drive:
             raise Failure(f"{path} is not on {drive}, where gap "
                           f"{format_gap_id(drive, gap_start)} is")
     k32, cluster_size, gap = find_gap(drive, gap_start)
@@ -861,12 +870,12 @@ def run_move(args):
 def run_copy(args):
     drive, gap_start = args.gap
     sources = resolve_files(args.files)
-    folder = os.path.realpath(args.to)
-    if os.path.splitdrive(folder)[0].upper() != drive:
+    folder = resolve_path(args.to)
+    if folder.drive.upper() != drive:
         raise Failure(f"{folder} is not on {drive}, where gap "
                       f"{format_gap_id(drive, gap_start)} is")
     try:
-        attributes = os.stat(long_path(folder)).st_file_attributes
+        attributes = long_path(folder).stat().st_file_attributes
     except OSError as exc:
         raise Failure(f"cannot read {folder}: {exc}") from exc
     if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
@@ -874,17 +883,18 @@ def run_copy(args):
     if attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
         raise Failure(f"{folder} compresses new files, which is not supported")
 
-    destinations = [os.path.join(folder, os.path.basename(path)) for path in sources]
-    if len({os.path.normcase(path) for path in destinations}) < len(destinations):
+    destinations = [folder / path.name for path in sources]
+    if len(set(destinations)) < len(destinations):
         raise Failure("several of the files have the same name")
     sizes = []
     for source, destination in zip(sources, destinations):
         try:
-            info = os.stat(long_path(source))
+            info = long_path(source).stat()
         except OSError as exc:
             raise Failure(f"cannot read {source}: {exc}") from exc
         if not stat.S_ISREG(info.st_mode):
             raise Failure(f"{source} is not a file")
+        # Path.exists(follow_symlinks=False) needs Python 3.12.
         if os.path.lexists(long_path(destination)):
             raise Failure(f"{destination} already exists")
         sizes.append(info.st_size)
@@ -907,7 +917,7 @@ def run_copy(args):
             except OSError as exc:
                 raise Failure(f"cannot copy {source}: {exc}\nFiles after it were not "
                               "copied.") from exc
-        if clusters:
+        if clusters and target is not None:
             where = f"clusters {target}-{target + clusters - 1}"
         else:
             where = "no clusters, because it is empty or small enough for the MFT"
@@ -931,9 +941,10 @@ def main(argv=None):
         return 1
 
     # File names can contain characters that the output encoding lacks.
-    sys.stdout.reconfigure(errors="backslashreplace")
-    sys.stderr.reconfigure(errors="backslashreplace")
+    sys.stdout.reconfigure(errors="backslashreplace")  # pyrefly: ignore[missing-attribute]
+    sys.stderr.reconfigure(errors="backslashreplace")  # pyrefly: ignore[missing-attribute]
     if getattr(args, "csv", False):
+        # pyrefly: ignore[missing-attribute]
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
     try:

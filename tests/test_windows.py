@@ -22,11 +22,13 @@ SCRIPT = Path(__file__).resolve().parent.parent / "gaps.py"
 CLUSTER = 4096
 
 sys.path.insert(0, str(SCRIPT.parent))
-import gaps as gaps_module  # noqa: E402
+import gaps as gaps_module
 
 
 def run(*command):
-    return subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+    return subprocess.run(
+        command, capture_output=True, check=False, encoding="utf-8", errors="replace",
+    )
 
 
 def gaps(*args):
@@ -42,7 +44,7 @@ def fsutil_extents(path):
         tuple(int(value, 16) for value in match)[0::2] + (int(match[1], 16),)
         for match in re.findall(
             r"VCN: 0x([0-9a-f]+)\s+Clusters: 0x([0-9a-f]+)\s+LCN: 0x([0-9a-f]+)",
-            result.stdout, re.I,
+            result.stdout, re.IGNORECASE,
         )
     ]
 
@@ -67,7 +69,7 @@ class WindowsVolumeTest(unittest.TestCase):
     def write(self, name, clusters):
         path = self.dir / name
         data = os.urandom(clusters * CLUSTER)
-        with open(path, "wb") as file:
+        with path.open("wb") as file:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
@@ -91,7 +93,7 @@ class WindowsVolumeTest(unittest.TestCase):
             free, _ = gaps_module.scan_volume(k32, volume)
             lcn = max(free, key=lambda gap: gap[1])[0]
             for path, size in (left, 50), (middle, clusters), (right, 50):
-                gaps_module.place_new_file(k32, volume, str(path), size, lcn)
+                gaps_module.place_new_file(k32, volume, path, size, lcn)
                 self.assert_at(path, lcn, size)
                 lcn += size
         start = fsutil_extents(middle)[0][1]
@@ -114,7 +116,7 @@ class WindowsVolumeTest(unittest.TestCase):
         for _ in range(pieces):
             for target in (path, other):
                 piece = os.urandom(clusters * CLUSTER)
-                with open(target, "ab") as file:
+                with target.open("ab") as file:
                     file.write(piece)
                     file.flush()
                     os.fsync(file.fileno())
@@ -157,7 +159,7 @@ class WindowsVolumeTest(unittest.TestCase):
     def test_move_file_that_is_open(self):
         gap, start, _ = self.make_gap()
         path = self.write("open.bin", 30)
-        with open(path, "r+b"):
+        with path.open("r+b"):
             self.move(gap, path, "--side", "left")
         self.assert_at(path, start, 30)
 
@@ -320,7 +322,7 @@ class WindowsVolumeTest(unittest.TestCase):
         real = gaps_module.hash_from_disk
 
         def corrupt_then_hash(k32, path, size):
-            with open(path, "r+b") as file:
+            with path.open("r+b") as file:
                 byte = file.read(1)
                 file.seek(0)
                 file.write(bytes([byte[0] ^ 1]))
@@ -374,7 +376,7 @@ class WindowsVolumeTest(unittest.TestCase):
         k32 = gaps_module.load_kernel32()
         for target in (start + 7, start + 100, start + 60, start):
             with gaps_module.open_volume(k32, DRIVE) as volume:
-                gaps_module.place_new_file(k32, volume, str(path), 100, target)
+                gaps_module.place_new_file(k32, volume, path, 100, target)
             self.assert_at(path, target, 100)
 
     def test_refuses_file_compressed_by_windows(self):
@@ -382,7 +384,7 @@ class WindowsVolumeTest(unittest.TestCase):
         # temporary file on the system drive and --dry-run to change nothing.
         system = os.environ["SystemDrive"]
         listing = gaps(system, "--no-files", "--csv", "--top", 1)
-        gap = list(csv.DictReader(io.StringIO(listing.stdout)))[0]["id"]
+        gap = next(csv.DictReader(io.StringIO(listing.stdout)))["id"]
         with tempfile.TemporaryDirectory(dir=f"{system}\\Windows\\Temp") as folder:
             packed = Path(folder) / "packed.exe"
             packed.write_bytes(b"abcd" * CLUSTER * 16)
