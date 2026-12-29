@@ -185,12 +185,71 @@ class WindowsVolumeTest(unittest.TestCase):
         self.assertEqual(len(list(folder.iterdir())), 300)
         self.assertFalse([g for g in self.list_gaps() if int(g["start_cluster"]) == start])
 
+    def test_move_folder_with_files(self):
+        gap, start, end = self.make_gap()
+        outside = self.dir / "outside"
+        outside.mkdir()
+        untouched = self.write("outside/untouched.bin", 5)
+        before = fsutil_extents(untouched)
+        folder = self.dir / "folder"
+        (folder / "a" / "deep").mkdir(parents=True)
+        deep = self.write("folder/a/deep/er.bin", 7)
+        one = self.write("folder/a/one.bin", 10)
+        last = self.write("folder/z.bin", 20)
+        first = self.make_fragmented("b.bin")
+        first = first.rename(folder / "b.bin")
+        self.hashes[first] = self.hashes.pop(self.dir / "b.bin")
+        (folder / "tiny.txt").write_text("x")
+        (folder / "a" / "hard link.bin").hardlink_to(last)
+        link = folder / "link"
+        self.assertEqual(run("cmd", "/c", "mklink", "/J", str(link), str(outside)).returncode, 0)
+
+        def check_layout(result, position):
+            """Check the files and return the clusters taken by everything."""
+            self.assertIn("skipping 1 files", result.stdout)
+            self.assertRegex(result.stdout, r"skipping .*link, which is a link")
+            used = 0
+            # Files come before subfolders, each folder's index before its files.
+            for path in (folder, first, last, folder / "a", one, folder / "a/deep", deep):
+                size = sum(clusters for _, _, clusters in fsutil_extents(path))
+                if size:
+                    self.assert_at(path, position(used, size), size)
+                used += size
+            self.assertGreaterEqual(used, 87)
+            self.assertEqual(fsutil_extents(untouched), before)
+            return used
+
+        old = fsutil_extents(first)
+        self.move(gap, folder, "--side", "left", "--dry-run")
+        self.assertEqual(fsutil_extents(first), old)
+        # The file is also in the folder, but is only moved once.
+        result = self.move(gap, folder, deep, "--side", "left")
+        used = check_layout(result, lambda done, size: start + done)
+
+        # Again, from the left side of the gap to the right side of what is left
+        gap = self.gap_at(start + used)["id"]
+        result = self.move(gap, folder, "--side", "right")
+        check_layout(result, lambda done, size: end - done - size)
+
+        compressed = folder / "a" / "compressed.bin"
+        compressed.write_bytes(b"abcd" * CLUSTER * 16)
+        self.assertEqual(run("compact", "/c", str(compressed)).returncode, 0)
+        run("fsutil", "volume", "flush", DRIVE)
+        old = fsutil_extents(first)
+        listed = max(self.list_gaps(), key=lambda gap: int(gap["clusters"]))["id"]
+        self.assert_refused("compressed.bin is compressed", listed, folder, "--side", "left")
+        self.assertEqual(fsutil_extents(first), old)
+
     def test_refusals(self):
         gap, _, _ = self.make_gap()
         self.assert_refused("has only", gap, self.write("big.bin", 201), "--side", "left")
         tiny = self.dir / "tiny.txt"
         tiny.write_text("x")
         self.assert_refused("no clusters", gap, tiny, "--side", "left")
+        (self.dir / "small").mkdir()
+        (self.dir / "small" / "tiny.txt").write_text("x")
+        self.assert_refused("no clusters", gap, self.dir / "small", "--side", "left")
+        self.assert_refused("whole drive", gap, f"{DRIVE}\\", "--side", "left")
         self.assert_refused("is not on", gap, SCRIPT, "--side", "left")
         self.assert_refused("cannot read", gap, self.dir / "missing", "--side", "left")
         self.assert_refused("no gap", f"{DRIVE[0]}-0-1", self.write("a.bin", 5), "--side", "left")
@@ -303,6 +362,122 @@ class WindowsVolumeTest(unittest.TestCase):
         self.copy(gap, source, "--side", "right", "--verify")
         self.assert_at(self.assert_copied(source), start, 17000)
 
+    def make_source_folder(self, sizes):
+        """Return a folder on another drive with files of the given sizes in bytes."""
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        self.assertNotEqual(parent.name[0].upper(), DRIVE[0].upper())
+        folder = Path(parent.name) / "folder \u0416"
+        folder.mkdir()
+        for name, size in sizes.items():
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(os.urandom(size))
+            os.utime(path, (1_600_000_000, 1_600_000_000))
+        return folder
+
+    def test_copy_folder(self):
+        gap, start, _ = self.make_gap()
+        source = self.make_source_folder({
+            "a/deep/er.bin": 7 * CLUSTER,
+            "a/one.bin": 10 * CLUSTER - 7,
+            "a/two.bin": 20 * CLUSTER,
+            "b.bin": 30 * CLUSTER + 1,
+            "tiny.txt": 20,
+            "z.bin": 5 * CLUSTER,
+        })
+        (source / "empty").mkdir()
+        single, = self.make_sources(single=3 * CLUSTER)
+        content = sorted(path.relative_to(source) for path in source.rglob("*"))
+        for i, path in enumerate([source, *source.rglob("*")]):
+            if path.is_dir():
+                os.utime(path, (1_500_000_000 + i, 1_500_000_000 + i))
+
+        self.copy(gap, source, single, "--side", "left", "--dry-run")
+        copy = self.dir / source.name
+        self.assertFalse(copy.exists())
+        output = self.copy(gap, source, single, "--side", "left", "--verify")
+        self.assertEqual(output.count("verified"), 7)
+        self.assertEqual(sorted(path.relative_to(copy) for path in copy.rglob("*")), content)
+        self.assertEqual(copy.stat().st_mtime, source.stat().st_mtime)
+        for name in content:
+            self.assertEqual((copy / name).stat().st_mtime, (source / name).stat().st_mtime, name)
+            if (source / name).is_file():
+                self.assertEqual((copy / name).read_bytes(), (source / name).read_bytes(), name)
+            else:
+                self.assertTrue((copy / name).is_dir(), name)
+        # The files of each folder come before those in its subfolders.
+        lcn = start
+        for path, clusters in (
+            (copy / "b.bin", 31), (copy / "z.bin", 5), (copy / "a/one.bin", 10),
+            (copy / "a/two.bin", 20), (copy / "a/deep/er.bin", 7),
+            (self.dir / single.name, 3),
+        ):
+            self.assert_at(path, lcn, clusters)
+            lcn += clusters
+
+    def test_copy_folder_right_into_root(self):
+        gap, _, end = self.make_gap()
+        source = self.make_source_folder({"a.bin": 10 * CLUSTER, "b/c.bin": 20 * CLUSTER})
+        source = source.rename(source.with_name("copied into root"))
+        result = gaps("copy", gap, source, "--to", f"{DRIVE}\\", "--side", "right")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        copy = Path(f"{DRIVE}\\") / source.name
+        self.assert_at(copy / "a.bin", end - 10, 10)
+        self.assert_at(copy / "b/c.bin", end - 30, 20)
+
+    def test_copy_folder_whose_index_lands_in_the_gap(self):
+        # Windows can put the index of the new folder where the next file goes.
+        gap, start, _ = self.make_gap()
+        names = [f"a rather long file name to grow the index {i:03}" for i in range(100)]
+        source = self.make_source_folder(dict.fromkeys(names, CLUSTER))
+        copy = self.dir / source.name
+        real = gaps_module.keep_folder_out_of_gap
+        in_the_way = 0
+
+        def put_index_in_gap_first(k32, volume, folder, gap):
+            nonlocal in_the_way
+            if folder == copy and (extents := fsutil_extents(folder)):
+                size = sum(clusters for _, _, clusters in extents)
+                gaps_module.place_new_file(k32, volume, folder, size, gap[0])
+                self.assertEqual(fsutil_extents(folder)[0][1], gap[0])
+                in_the_way += 1
+            real(k32, volume, folder, gap)
+
+        with mock.patch.object(gaps_module, "keep_folder_out_of_gap", put_index_in_gap_first):
+            code, _, errors = self.run_in_process(
+                "copy", gap, source, "--to", self.dir, "--side", "left", terminal=False,
+            )
+        self.assertEqual((code, errors), (0, ""))
+        self.assertGreater(in_the_way, 50)
+        for i, name in enumerate(names):
+            self.assert_at(copy / name, start + i, 1)
+            self.assertEqual((copy / name).read_bytes(), (source / name).read_bytes())
+
+    def test_failed_folder_copy(self):
+        gap, _, _ = self.make_gap()
+        source = self.make_source_folder({"a.bin": 5 * CLUSTER, "b/c/d.bin": 5 * CLUSTER})
+        copy = self.dir / source.name
+        real = gaps_module.hash_from_disk
+        for bad in ("a.bin", "d.bin"):
+            with mock.patch.object(
+                gaps_module, "hash_from_disk",
+                lambda k32, path, size, bad=bad: path.name != bad and real(k32, path, size),
+            ):
+                code, _, errors = self.run_in_process(
+                    "copy", gap, source, "--to", self.dir, "--side", "left", "--verify",
+                    terminal=False,
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("does not match", errors)
+            self.assertNotIn("warning", errors)
+            if bad == "a.bin":
+                self.assertFalse(copy.exists())
+                run("fsutil", "volume", "flush", DRIVE)  # frees the clusters
+        # What was finished stays, but not the empty folders after it.
+        self.assertEqual(list(copy.rglob("*")), [copy / "a.bin"])
+        self.assertEqual((copy / "a.bin").read_bytes(), (source / "a.bin").read_bytes())
+
     def test_copy_refusals(self):
         gap, _, _ = self.make_gap()
         big, small = self.make_sources(big=200 * CLUSTER + 1, small=5 * CLUSTER)
@@ -313,7 +488,15 @@ class WindowsVolumeTest(unittest.TestCase):
             )
 
         refused("has only", big)
-        refused("is not a file", small.parent)
+        folder = self.make_source_folder({"a.bin": CLUSTER, "b/c.bin": 200 * CLUSTER})
+        refused("has only", folder)
+        refused("whole drive", f"{os.environ['SystemDrive']}\\")
+        link = folder / "b" / "link"
+        self.assertEqual(run("cmd", "/c", "mklink", "/J", str(link), str(folder)).returncode, 0)
+        refused("link is a link", folder)
+        self.assertFalse((self.dir / folder.name).exists())
+        (self.dir / folder.name).mkdir()
+        refused("already exists", folder)
         refused("cannot read", small.parent / "missing")
         refused("is not on", small, to=small.parent)
         refused("cannot read", small, to=self.dir / "missing")

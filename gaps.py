@@ -5,6 +5,8 @@
     gaps.py move C-1A2B-5K C:\\a.iso --side left        move a file into a gap
     gaps.py copy C-1A2B-5K D:\\b.iso --to C:\\isos --side left --verify
                                                         copy a file into a gap
+    gaps.py copy C-1A2B-5K D:\\music --to C:\\ --side left
+                                                        copy a folder into a gap
 
 Uses the Windows defragmentation API: gaps come from the volume's cluster
 allocation bitmap, and files are moved by the file system itself, which refuses
@@ -30,7 +32,7 @@ import stat
 import struct
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 
@@ -42,6 +44,7 @@ OPEN_EXISTING = 3
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000  # needed to open directories
 FILE_FLAG_NO_BUFFERING = 0x20000000
 FILE_END_OF_FILE_INFO = 6
+REPARSE_TAG_NAME_SURROGATE = 0x20000000  # set for symbolic links and junctions
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 FSCTL_GET_VOLUME_BITMAP = 0x0009006F
@@ -360,7 +363,10 @@ def read_extents(k32, handle):
 
 
 def count_movable_clusters(k32, path):
-    """Return the size of a file in clusters, or raise Failure if unsuitable."""
+    """Return the size of a file in clusters, or raise Failure if unsuitable.
+
+    It is 0 if the file is empty or small enough to be stored in the MFT.
+    """
     attributes = long_path(path).stat().st_file_attributes
     with open_file(k32, path) as handle:
         extents = read_extents(k32, handle)
@@ -372,9 +378,6 @@ def count_movable_clusters(k32, path):
         attributes & special and not attributes & stat.FILE_ATTRIBUTE_DIRECTORY
     ):
         raise Failure(f"{path} is compressed or sparse, which is not supported")
-    if not extents:
-        raise Failure(f"{path} has no clusters of its own to move "
-                      "(it is empty or small enough to be stored in the MFT)")
     return sum(count for _, _, count in extents)
 
 
@@ -471,6 +474,8 @@ def move_file(k32, volume, path, size, target, label="moving"):
 
 def move_out_of_the_way(k32, volume, handle, extents, start, end):
     """Move the parts of a file that lie in clusters start to end elsewhere."""
+    if not any(lcn < end and lcn + count > start for _, lcn, count in extents):
+        return
     free = []
     for lcn, count in scan_volume(k32, volume)[0]:
         for first, last in (lcn, min(lcn + count, start)), (max(lcn, end), lcn + count):
@@ -501,9 +506,21 @@ def place_new_file(k32, volume, path, size, target):
         extents = read_extents(k32, handle)
         if is_at(extents, target):
             return
-        if any(lcn < target + size and lcn + count > target for _, lcn, count in extents):
-            move_out_of_the_way(k32, volume, handle, extents, target, target + size)
+        move_out_of_the_way(k32, volume, handle, extents, target, target + size)
     move_file(k32, volume, path, size, target, label="reserving space")
+
+
+def keep_folder_out_of_gap(k32, volume, folder, gap):
+    """Move the index of a folder elsewhere if Windows put it into the gap.
+
+    To be called when something was added to the folder, which can make its index
+    grow. It would be in the way of the files that are still to be copied.
+    """
+    start, count = gap
+    with open_file(k32, folder) as handle:
+        move_out_of_the_way(
+            k32, volume, handle, read_extents(k32, handle), start, start + count,
+        )
 
 
 def set_file_size(k32, file, size):
@@ -545,6 +562,13 @@ def hash_from_disk(k32, path, size):
     return digest.hexdigest()
 
 
+def copy_dates(source, destination):
+    try:
+        shutil.copystat(long_path(source), long_path(destination))
+    except OSError as exc:
+        print(f"warning: cannot copy the dates of {source}: {exc}", file=sys.stderr)
+
+
 def copy_file(k32, volume, source, destination, gap, side, verify):
     """Copy a file into a gap. Return (target or None, clusters, hash or None).
 
@@ -557,6 +581,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
         size = os.fstat(reader.fileno()).st_size
         with long_path(destination).open("xb") as writer:
             try:
+                keep_folder_out_of_gap(k32, volume, destination.parent, gap)
                 set_file_size(k32, writer, size)
                 with open_file(k32, destination) as handle:
                     clusters = sum(count for _, _, count in read_extents(k32, handle))
@@ -597,11 +622,7 @@ def copy_file(k32, volume, source, destination, gap, side, verify):
                     print(f"warning: cannot delete the incomplete copy {destination}: "
                           f"{exc}", file=sys.stderr)
                 raise
-    # Last, because it can make the copy read-only.
-    try:
-        shutil.copystat(long_path(source), long_path(destination))
-    except OSError as exc:
-        print(f"warning: cannot copy the dates of {source}: {exc}", file=sys.stderr)
+    copy_dates(source, destination)  # last, because it can make the copy read-only
     return target, clusters, digest.hexdigest() if digest else None
 
 
@@ -710,25 +731,27 @@ def add_gap_arguments(parser, verb, file_help):
 def parse_move_args(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} move",
-        description="Move files into a gap, against one of its sides. Each file ends "
-                    "up in one piece. Only the location on the disk changes, not the "
-                    "folder or the contents. Run from an elevated (Administrator) "
-                    "prompt.",
+        description="Move files, or folders with everything in them, into a gap, "
+                    "against one of its sides. Each file ends up in one piece. Only "
+                    "the location on the disk changes, not the path or the contents. "
+                    "Links inside folders are skipped. Run from an elevated "
+                    "(Administrator) prompt.",
     )
-    add_gap_arguments(parser, "move", "file or folder index to move")
+    add_gap_arguments(parser, "move", "file or folder to move")
     return parser.parse_args(argv)
 
 
 def parse_copy_args(argv):
     parser = argparse.ArgumentParser(
         prog=f"{Path(sys.argv[0]).name} copy",
-        description="Copy files, usually from another drive, into a gap, against one "
-                    "of its sides. Each copy ends up in one piece. Existing files are "
-                    "never overwritten and incomplete copies are deleted. Dates are "
-                    "copied, permissions and alternate data streams are not. Run from "
-                    "an elevated (Administrator) prompt.",
+        description="Copy files, or folders with everything in them, into a gap, "
+                    "against one of its sides. They usually come from another drive. "
+                    "Each copy ends up in one piece. Existing files are never "
+                    "overwritten and incomplete copies are deleted. Dates are copied; "
+                    "permissions, alternate data streams and attributes such as hidden "
+                    "are not. Run from an elevated (Administrator) prompt.",
     )
-    add_gap_arguments(parser, "copy", "file to copy")
+    add_gap_arguments(parser, "copy", "file or folder to copy")
     parser.add_argument(
         "-t", "--to", required=True, type=Path, metavar="FOLDER",
         help="existing folder for the copies, on the same drive as the gap",
@@ -845,6 +868,73 @@ def check_fit(drive, gap, needed, cluster_size):
                       f"{format_size(gap[1] * cluster_size)}")
 
 
+def is_link(info):
+    return bool(info.st_reparse_tag & REPARSE_TAG_NAME_SURROGATE)
+
+
+def walk(path):
+    """Return [(path, lstat result), ...] for a file or a whole folder.
+
+    Folders come before their contents. The files in a folder come before its
+    subfolders, so that they end up next to each other. Links are not followed.
+    """
+    try:
+        info = long_path(path).lstat()
+        if is_link(info) or stat.S_ISREG(info.st_mode):
+            return [(path, info)]
+        if not stat.S_ISDIR(info.st_mode):
+            raise Failure(f"{path} is not a file or folder")
+        names = sorted(entry.name for entry in long_path(path).iterdir())
+    except OSError as exc:
+        raise Failure(f"cannot read {path}: {exc}") from exc
+    trees = [walk(path / name) for name in names]
+    trees.sort(key=lambda tree: stat.S_ISDIR(tree[0][1].st_mode))
+    return [(path, info), *(entry for tree in trees for entry in tree)]
+
+
+def refuse_whole_drive(path):
+    if not path.name:
+        raise Failure(f"{path} is a whole drive; name the folders and files in it instead")
+
+
+def list_moves(k32, paths):
+    """Return [(path, description, clusters), ...] for files and whole folders."""
+    moves = []
+    seen = set()
+    small = 0
+    for path in paths:
+        refuse_whole_drive(path)
+        movable = False
+        for entry, info in walk(path):
+            if is_link(info):
+                print(f"skipping {entry}, which is a link to another place")
+                continue
+            # The same file can be found twice, through hard links or because both
+            # it and its folder were named. The ID is 0 if it could not be read.
+            key = info.st_ino or entry
+            if key in seen:
+                movable = True
+                continue
+            seen.add(key)
+            try:
+                clusters = count_movable_clusters(k32, entry)
+            except OSError as exc:
+                raise Failure(f"cannot read {entry}: {exc}") from exc
+            is_folder = stat.S_ISDIR(info.st_mode)
+            if clusters:
+                moves.append((entry, f"the index of {entry}" if is_folder else entry, clusters))
+                movable = True
+            elif not is_folder:
+                small += 1
+        if not movable:
+            raise Failure(f"{path} has no clusters of its own to move "
+                          "(it is empty or small enough to be stored in the MFT)")
+    if small:
+        print(f"skipping {small} files without clusters of their own (empty or small "
+              "enough to be stored in the MFT)", flush=True)
+    return moves
+
+
 def run_move(args):
     drive, gap = args.gap
     paths = resolve_files(args.files)
@@ -854,68 +944,69 @@ def run_move(args):
                           f"{format_gap_id(drive, gap)} is")
     k32, cluster_size = find_gap(drive, gap)
 
-    sizes = []
-    for path in paths:
-        try:
-            sizes.append(count_movable_clusters(k32, path))
-        except OSError as exc:
-            raise Failure(f"cannot read {path}: {exc}") from exc
-    check_fit(drive, gap, sum(sizes), cluster_size)
+    moves = list_moves(k32, paths)
+    check_fit(drive, gap, sum(clusters for _, _, clusters in moves), cluster_size)
 
-    for path, size in zip(paths, sizes):
+    for path, description, size in moves:
         target, gap = take_space(gap, size, args.side)
         if not args.dry_run:
-            print(f"moving {path} ({format_size(size * cluster_size)})...", flush=True)
+            print(f"moving {description} ({format_size(size * cluster_size)})...", flush=True)
             try:
                 with open_volume(k32, drive) as volume:
                     move_file(k32, volume, path, size, target)
             except OSError as exc:
-                raise Failure(f"cannot move {path}: {exc}\nIts contents are intact, but it "
-                              "may have been moved partly. Files after it were not "
-                              "moved.") from exc
-        print(f"{'would move' if args.dry_run else 'moved'} {path} to clusters "
+                raise Failure(f"cannot move {description}: {exc}\nIts contents are intact, "
+                              "but it may have been moved partly. Files after it were "
+                              "not moved.") from exc
+        print(f"{'would move' if args.dry_run else 'moved'} {description} to clusters "
               f"{target}-{target + size - 1}", flush=True)
 
 
-def run_copy(args):
-    drive, gap = args.gap
-    sources = resolve_files(args.files)
-    folder = resolve_path(args.to)
-    if folder.drive.upper() != drive:
-        raise Failure(f"{folder} is not on {drive}, where gap "
-                      f"{format_gap_id(drive, gap)} is")
-    try:
-        attributes = long_path(folder).stat().st_file_attributes
-    except OSError as exc:
-        raise Failure(f"cannot read {folder}: {exc}") from exc
-    if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
-        raise Failure(f"{folder} is not a folder")
-    if attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
-        raise Failure(f"{folder} compresses new files, which is not supported")
+def list_copies(sources, folder):
+    """Return [(source, destination, size), ...] for files and whole folders.
 
-    destinations = [folder / path.name for path in sources]
-    if len(set(destinations)) < len(destinations):
-        raise Failure("several of the files have the same name")
-    sizes = []
-    for source, destination in zip(sources, destinations):
-        try:
-            info = long_path(source).stat()
-        except OSError as exc:
-            raise Failure(f"cannot read {source}: {exc}") from exc
-        if not stat.S_ISREG(info.st_mode):
-            raise Failure(f"{source} is not a file")
+    Folders have None as their size.
+    """
+    entries = []
+    seen = set()
+    for source in sources:
+        refuse_whole_drive(source)
         # Path.exists(follow_symlinks=False) needs Python 3.12.
-        if os.path.lexists(long_path(destination)):
-            raise Failure(f"{destination} already exists")
-        sizes.append(info.st_size)
+        if os.path.lexists(long_path(folder / source.name)):
+            raise Failure(f"{folder / source.name} already exists")
+        for path, info in walk(source):
+            if is_link(info):
+                raise Failure(f"{path} is a link to another place, which is not supported")
+            destination = folder / path.relative_to(source.parent)
+            if destination in seen:
+                raise Failure(f"several of the files have the same name, {destination}")
+            seen.add(destination)
+            size = None if stat.S_ISDIR(info.st_mode) else info.st_size
+            entries.append((path, destination, size))
+    return entries
 
-    k32, cluster_size = find_gap(drive, gap)
-    needed = [-(-size // cluster_size) for size in sizes]
-    check_fit(drive, gap, sum(needed), cluster_size)
 
-    for source, destination, size, clusters in zip(sources, destinations, sizes, needed):
+def copy_entries(args, k32, cluster_size, entries, created):
+    """Copy what list_copies returned, adding each new folder to created."""
+    drive, gap = args.gap
+    for source, destination, size in entries:
+        if size is None:
+            if not args.dry_run:
+                try:
+                    long_path(destination).mkdir()
+                    created.append((source, destination))
+                    with open_volume(k32, drive) as volume:
+                        keep_folder_out_of_gap(k32, volume, destination.parent, gap)
+                except OSError as exc:
+                    raise Failure(f"cannot create {destination}: {exc}\nFiles after it "
+                                  "were not copied.") from exc
+            print(f"{'would create' if args.dry_run else 'created'} folder {destination}",
+                  flush=True)
+            continue
+
         digest = None
         if args.dry_run:
+            clusters = -(-size // cluster_size)
             target, _ = take_space(gap, clusters, args.side)
         else:
             print(f"copying {source} ({format_size(size)})...", flush=True)
@@ -936,6 +1027,41 @@ def run_copy(args):
         if digest:
             print(f"verified, SHA-256 {digest}", flush=True)
         _, gap = take_space(gap, clusters, args.side)
+
+
+def run_copy(args):
+    drive, gap = args.gap
+    sources = resolve_files(args.files)
+    folder = resolve_path(args.to)
+    if folder.drive.upper() != drive:
+        raise Failure(f"{folder} is not on {drive}, where gap "
+                      f"{format_gap_id(drive, gap)} is")
+    try:
+        attributes = long_path(folder).stat().st_file_attributes
+    except OSError as exc:
+        raise Failure(f"cannot read {folder}: {exc}") from exc
+    if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+        raise Failure(f"{folder} is not a folder")
+    if attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
+        raise Failure(f"{folder} compresses new files, which is not supported")
+
+    entries = list_copies(sources, folder)
+    k32, cluster_size = find_gap(drive, gap)
+    needed = sum(-(-size // cluster_size) for _, _, size in entries if size is not None)
+    check_fit(drive, gap, needed, cluster_size)
+
+    created = []
+    try:
+        copy_entries(args, k32, cluster_size, entries, created)
+    except BaseException:
+        # Folders that are still empty would only be in the way of another attempt.
+        for _, destination in reversed(created):
+            with suppress(OSError):
+                long_path(destination).rmdir()
+        raise
+    # Last, because adding files to a folder changes its date.
+    for source, destination in reversed(created):
+        copy_dates(source, destination)
 
 
 def main(argv=None):

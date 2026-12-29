@@ -1,7 +1,7 @@
 # defrag
 
 Lists the free-space gaps on a Windows volume, with their sizes and the files on
-both sides, and moves or copies files into them.
+both sides, and moves or copies files and whole folders into them.
 
 Install [uv](https://docs.astral.sh/uv/), then run from an Administrator prompt:
 
@@ -26,6 +26,17 @@ name all files in one command where possible.
 Files to move must be on the same drive as the gap. Compressed and sparse files
 are not supported.
 
+Name a folder to move everything in it, including its subfolders and the folder
+indexes, which are the lists of files that Windows keeps for each folder:
+
+```
+uv run gaps.py move C-1A2B-5K C:\music --side left
+```
+
+Only the location on the disk changes; the files keep their paths. Links inside
+the folder are skipped, and so are files so small that Windows stores them in the
+MFT. If the folder contains a compressed or sparse file, nothing is moved.
+
 To copy files from another drive into the gap, name the folder they should
 appear in. `--verify` reads each copy back from the disk and compares its SHA-256
 hash with the original:
@@ -35,6 +46,18 @@ uv run gaps.py copy C-1A2B-5K D:\file.iso --to C:\isos --side left --verify
 ```
 
 Existing files are never overwritten, and incomplete copies are deleted.
+
+Name a folder to copy it with all its files and subfolders. This creates
+`C:\backup\music`:
+
+```
+uv run gaps.py copy C-1A2B-5K D:\music --to C:\backup --side left
+```
+
+The files end up one after another in the gap, those in a folder before those in
+its subfolders. The folder must not exist in the new place yet, and folders that
+contain symbolic links or junctions are refused. If copying fails halfway, the
+files that were already finished are kept.
 
 With several files, the first one touches the chosen side and each further one
 touches the one before it. Progress is shown for large files, unless the error
