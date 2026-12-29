@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""List the free-space gaps on a Windows volume and move files into them.
+"""List the free-space gaps on a Windows volume and move or copy files into them.
 
-    gaps.py C:                                      list the gaps
-    gaps.py move C-1A2B D.iso --side left           move a file into a gap
+    gaps.py C:                                          list the gaps
+    gaps.py move C-1A2B C:\\a.iso --side left           move a file into a gap
+    gaps.py copy C-1A2B D:\\b.iso --to C:\\isos --side left --verify
+                                                        copy a file into a gap
 
 Uses the Windows defragmentation API: gaps come from the volume's cluster
 allocation bitmap, and files are moved by the file system itself, which refuses
@@ -19,8 +21,11 @@ import argparse
 import csv
 import ctypes
 import errno
+import hashlib
+import mmap
 import os
 import re
+import shutil
 import stat
 import struct
 import sys
@@ -33,6 +38,8 @@ SYNCHRONIZE = 0x100000
 FILE_SHARE_ALL = 0x1 | 0x2 | 0x4  # read, write, delete
 OPEN_EXISTING = 3
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000  # needed to open directories
+FILE_FLAG_NO_BUFFERING = 0x20000000
+FILE_END_OF_FILE_INFO = 6
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 FSCTL_GET_VOLUME_BITMAP = 0x0009006F
@@ -68,6 +75,7 @@ LOOKUP_BUFFER_LIMIT = 512 * 1024 * 1024
 
 # Files are moved in pieces so that Ctrl+C works during large moves.
 MOVE_CHUNK_CLUSTERS = 16384
+COPY_CHUNK_BYTES = 4 * 1024 * 1024
 
 BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -106,6 +114,15 @@ def load_kernel32():
         [wintypes.LPCWSTR] + [ctypes.POINTER(wintypes.DWORD)] * 4
     )
     k32.GetDiskFreeSpaceW.restype = wintypes.BOOL
+    k32.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    k32.SetFileInformationByHandle.restype = wintypes.BOOL
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
     return k32
@@ -357,23 +374,34 @@ def count_movable_clusters(k32, path):
     return sum(count for _, _, count in extents)
 
 
-def plan_moves(gap, sizes, side):
-    """Return the target cluster for each file.
+def take_space(gap, size, side):
+    """Return (target cluster, remaining gap) for a file put against one side.
 
-    The first file touches the chosen side of the gap, the next one touches the
-    first, and so on.
+    Calling this again with the remaining gap puts the next file against the
+    previous one.
     """
     start, count = gap
-    end = start + count
-    targets = []
-    for size in sizes:
-        if side == "left":
-            targets.append(start)
-            start += size
-        else:
-            end -= size
-            targets.append(end)
-    return targets
+    if side == "left":
+        return start, (start + size, count - size)
+    return start + count - size, (start, count - size)
+
+
+def move_clusters(k32, volume, handle, vcn, lcn, count):
+    """Move part of an open file to free clusters starting at lcn."""
+    while count:
+        piece = min(count, MOVE_CHUNK_CLUSTERS)
+        data = MoveFileData(handle, vcn, lcn, piece)
+        error, _ = device_control(k32, volume, FSCTL_MOVE_FILE, data)
+        if error:
+            raise ctypes.WinError(error)
+        vcn += piece
+        lcn += piece
+        count -= piece
+
+
+def is_at(extents, target):
+    """Tell whether a file occupies consecutive clusters starting at target."""
+    return all(lcn == target + vcn for vcn, lcn, _ in extents)
 
 
 def move_file(k32, volume, path, size, target):
@@ -382,23 +410,136 @@ def move_file(k32, volume, path, size, target):
         extents = read_extents(k32, handle)
         if any(lcn < 0 for _, lcn, _ in extents) or sum(e[2] for e in extents) != size:
             raise OSError("the file changed in the meantime")
-        lcn = target
         for vcn, _, count in extents:
-            while count:
-                piece = min(count, MOVE_CHUNK_CLUSTERS)
-                data = MoveFileData(handle, vcn, lcn, piece)
-                error, _ = device_control(k32, volume, FSCTL_MOVE_FILE, data)
-                if error:
-                    raise ctypes.WinError(error)
-                vcn += piece
-                lcn += piece
-                count -= piece
+            move_clusters(k32, volume, handle, vcn, target + vcn, count)
+        if not is_at(read_extents(k32, handle), target):
+            raise OSError("the file did not end up in one piece in the gap")
 
-        lcn = target
-        for _, actual, count in read_extents(k32, handle):
-            if actual != lcn:
-                raise OSError("the file did not end up in one piece in the gap")
-            lcn += count
+
+def move_out_of_the_way(k32, volume, handle, extents, start, end):
+    """Move the parts of a file that lie in clusters start to end elsewhere."""
+    free = []
+    for lcn, count in scan_volume(k32, volume)[0]:
+        for first, last in (lcn, min(lcn + count, start)), (max(lcn, end), lcn + count):
+            if first < last:
+                free.append((last - first, first))
+    free.sort()
+    for vcn, lcn, count in extents:
+        first, last = max(lcn, start), min(lcn + count, end)
+        while first < last:
+            if not free:
+                raise OSError("there is not enough free space outside the gap to "
+                              "arrange the file")
+            space, target = free.pop()
+            piece = min(space, last - first)
+            move_clusters(k32, volume, handle, vcn + first - lcn, target, piece)
+            if space > piece:
+                free.append((space - piece, target + piece))
+            first += piece
+
+
+def place_new_file(k32, volume, path, size, target):
+    """Like move_file, for a file that may itself occupy part of the target.
+
+    Windows chooses where a new file goes, which can be inside the gap.
+    """
+    with open_file(k32, path) as handle:
+        extents = read_extents(k32, handle)
+        if is_at(extents, target):
+            return
+        if any(lcn < target + size and lcn + count > target for _, lcn, count in extents):
+            move_out_of_the_way(k32, volume, handle, extents, target, target + size)
+    move_file(k32, volume, path, size, target)
+
+
+def set_file_size(k32, file, size):
+    """Extend an open file, which allocates its clusters without writing them."""
+    import msvcrt  # only exists on Windows
+
+    data = ctypes.c_longlong(size)
+    if not k32.SetFileInformationByHandle(
+        msvcrt.get_osfhandle(file.fileno()), FILE_END_OF_FILE_INFO,
+        ctypes.byref(data), ctypes.sizeof(data),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def hash_from_disk(k32, path):
+    """Return the SHA-256 of a file, read from the disk and not from the cache."""
+    digest = hashlib.sha256()
+    # Unbuffered reads need memory that is aligned to the sector size.
+    memory = mmap.mmap(-1, COPY_CHUNK_BYTES)
+    buffer = (ctypes.c_char * COPY_CHUNK_BYTES).from_buffer(memory)
+    returned = wintypes.DWORD()
+    with open_handle(k32, long_path(path), GENERIC_READ, FILE_FLAG_NO_BUFFERING) as handle:
+        while True:
+            if not k32.ReadFile(
+                handle, buffer, COPY_CHUNK_BYTES, ctypes.byref(returned), None,
+            ):
+                error = ctypes.get_last_error()
+                if error == ERROR_HANDLE_EOF:
+                    break
+                raise ctypes.WinError(error)
+            digest.update(memoryview(buffer)[:returned.value])
+            if returned.value < COPY_CHUNK_BYTES:
+                break
+    return digest.hexdigest()
+
+
+def copy_file(k32, volume, source, destination, gap, side, verify):
+    """Copy a file into a gap. Return (target or None, clusters, hash or None).
+
+    The clusters are allocated and moved into the gap before anything is
+    written, so the contents are only written once. The target is None if the
+    file is so small that Windows stores it in the MFT.
+    """
+    digest = hashlib.sha256() if verify else None
+    with open(long_path(source), "rb") as reader:
+        size = os.fstat(reader.fileno()).st_size
+        with open(long_path(destination), "xb") as writer:
+            try:
+                set_file_size(k32, writer, size)
+                with open_file(k32, destination) as handle:
+                    clusters = sum(count for _, _, count in read_extents(k32, handle))
+                target = None
+                if clusters:
+                    if clusters > gap[1]:
+                        raise OSError("the file does not fit in the gap")
+                    target, _ = take_space(gap, clusters, side)
+                    place_new_file(k32, volume, destination, clusters, target)
+
+                copied = 0
+                while chunk := reader.read(COPY_CHUNK_BYTES):
+                    copied += len(chunk)
+                    if copied > size:
+                        break
+                    writer.write(chunk)
+                    if verify:
+                        digest.update(chunk)
+                if copied != size:
+                    raise OSError("the file changed while it was being copied")
+                writer.flush()
+                os.fsync(writer.fileno())
+
+                if verify and hash_from_disk(k32, destination) != digest.hexdigest():
+                    raise OSError("the hash of the copy does not match the original")
+                with open_file(k32, destination) as handle:
+                    if target is not None and not is_at(read_extents(k32, handle), target):
+                        raise OSError("the copy did not stay in the gap")
+            except BaseException:
+                try:
+                    writer.close()
+                    os.unlink(long_path(destination))
+                except OSError as exc:
+                    print(f"warning: cannot delete the incomplete copy {destination}: "
+                          f"{exc}", file=sys.stderr)
+                raise
+    # Last, because it can make the copy read-only.
+    try:
+        shutil.copystat(long_path(source), long_path(destination))
+    except OSError as exc:
+        print(f"warning: cannot copy the dates of {source}: {exc}", file=sys.stderr)
+    return target, clusters, digest.hexdigest() if verify else None
 
 
 def format_gap_id(drive, start):
@@ -454,7 +595,8 @@ def parse_list_args(argv):
         description="List the free-space gaps on a Windows volume, their sizes and "
                     "the files on both sides. Run from an elevated (Administrator) "
                     "prompt.",
-        epilog="To move files into a gap, see: %(prog)s move --help",
+        epilog="To put files into a gap, see: %(prog)s move --help (files on the same "
+               "drive) and %(prog)s copy --help (files from anywhere)",
     )
     parser.add_argument("drive", type=parse_drive, help="drive to inspect, e.g. C:")
     parser.add_argument(
@@ -479,6 +621,23 @@ def parse_list_args(argv):
     return parser.parse_args(argv)
 
 
+def add_gap_arguments(parser, verb, file_help):
+    parser.add_argument("gap", type=parse_gap_id, help="gap ID from the list, e.g. C-1A2B")
+    parser.add_argument(
+        "files", nargs="+", metavar="file",
+        help=f"{file_help}; the first one touches the chosen side and each further "
+             "one touches the one before it",
+    )
+    parser.add_argument(
+        "-s", "--side", choices=["left", "right"], required=True,
+        help="left: next to the file before the gap; right: next to the file after it",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help=f"show what would be done, but do not {verb} anything",
+    )
+
+
 def parse_move_args(argv):
     parser = argparse.ArgumentParser(
         prog=f"{os.path.basename(sys.argv[0])} move",
@@ -487,18 +646,28 @@ def parse_move_args(argv):
                     "folder or the contents. Run from an elevated (Administrator) "
                     "prompt.",
     )
-    parser.add_argument("gap", type=parse_gap_id, help="gap ID from the list, e.g. C-1A2B")
+    add_gap_arguments(parser, "move", "file or folder index to move")
+    return parser.parse_args(argv)
+
+
+def parse_copy_args(argv):
+    parser = argparse.ArgumentParser(
+        prog=f"{os.path.basename(sys.argv[0])} copy",
+        description="Copy files, usually from another drive, into a gap, against one "
+                    "of its sides. Each copy ends up in one piece. Existing files are "
+                    "never overwritten and incomplete copies are deleted. Dates are "
+                    "copied, permissions and alternate data streams are not. Run from "
+                    "an elevated (Administrator) prompt.",
+    )
+    add_gap_arguments(parser, "copy", "file to copy")
     parser.add_argument(
-        "files", nargs="+", metavar="file",
-        help="file or folder index to move; the first one touches the chosen side "
-             "and each further one touches the one before it",
+        "-t", "--to", required=True, metavar="FOLDER",
+        help="existing folder for the copies, on the same drive as the gap",
     )
     parser.add_argument(
-        "-s", "--side", choices=["left", "right"], required=True,
-        help="left: next to the file before the gap; right: next to the file after it",
-    )
-    parser.add_argument(
-        "--dry-run", action="store_true", help="show what would be moved, but do not move it",
+        "--verify", action="store_true",
+        help="read each copy back from the disk and compare its SHA-256 hash with "
+             "that of the original",
     )
     return parser.parse_args(argv)
 
@@ -566,17 +735,15 @@ def run_list(args):
           f"largest {format_size(largest)}, cluster size {format_size(cluster_size)}")
 
 
-def run_move(args):
-    drive, gap_start = args.gap
-    gap_id = format_gap_id(drive, gap_start)
-
-    paths = [os.path.realpath(path) for path in args.files]
+def resolve_files(files):
+    paths = [os.path.realpath(path) for path in files]
     if len({os.path.normcase(path) for path in paths}) < len(paths):
         raise Failure("the same file is listed more than once")
-    for path in paths:
-        if os.path.splitdrive(path)[0].upper() != drive:
-            raise Failure(f"{path} is not on {drive}, where gap {gap_id} is")
+    return paths
 
+
+def find_gap(drive, gap_start):
+    """Return (kernel32, cluster size, gap) or raise Failure."""
     try:
         k32 = load_kernel32()
         cluster_size = get_cluster_size(k32, drive)
@@ -584,9 +751,28 @@ def run_move(args):
             gaps, _ = scan_volume(k32, volume)
     except OSError as exc:
         raise drive_failure(drive, exc) from exc
-    gap = next((gap for gap in gaps if gap[0] == gap_start), None)
-    if gap is None:
-        raise Failure(f"there is no gap {gap_id} (any more); list the gaps again")
+    for gap in gaps:
+        if gap[0] == gap_start:
+            return k32, cluster_size, gap
+    raise Failure(f"there is no gap {format_gap_id(drive, gap_start)} (any more); "
+                  "list the gaps again")
+
+
+def check_fit(drive, gap, needed, cluster_size):
+    if needed > gap[1]:
+        raise Failure(f"the files need {format_size(needed * cluster_size)}, but gap "
+                      f"{format_gap_id(drive, gap[0])} has only "
+                      f"{format_size(gap[1] * cluster_size)}")
+
+
+def run_move(args):
+    drive, gap_start = args.gap
+    paths = resolve_files(args.files)
+    for path in paths:
+        if os.path.splitdrive(path)[0].upper() != drive:
+            raise Failure(f"{path} is not on {drive}, where gap "
+                          f"{format_gap_id(drive, gap_start)} is")
+    k32, cluster_size, gap = find_gap(drive, gap_start)
 
     sizes = []
     for path in paths:
@@ -594,11 +780,10 @@ def run_move(args):
             sizes.append(count_movable_clusters(k32, path))
         except OSError as exc:
             raise Failure(f"cannot read {path}: {exc}") from exc
-    if sum(sizes) > gap[1]:
-        raise Failure(f"the files need {format_size(sum(sizes) * cluster_size)}, but gap "
-                      f"{gap_id} has only {format_size(gap[1] * cluster_size)}")
+    check_fit(drive, gap, sum(sizes), cluster_size)
 
-    for path, size, target in zip(paths, sizes, plan_moves(gap, sizes, args.side)):
+    for path, size in zip(paths, sizes):
+        target, gap = take_space(gap, size, args.side)
         if not args.dry_run:
             try:
                 with open_volume(k32, drive) as volume:
@@ -612,10 +797,72 @@ def run_move(args):
               f"{target}-{target + size - 1}", flush=True)
 
 
+def run_copy(args):
+    drive, gap_start = args.gap
+    sources = resolve_files(args.files)
+    folder = os.path.realpath(args.to)
+    if os.path.splitdrive(folder)[0].upper() != drive:
+        raise Failure(f"{folder} is not on {drive}, where gap "
+                      f"{format_gap_id(drive, gap_start)} is")
+    try:
+        attributes = os.stat(long_path(folder)).st_file_attributes
+    except OSError as exc:
+        raise Failure(f"cannot read {folder}: {exc}") from exc
+    if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+        raise Failure(f"{folder} is not a folder")
+    if attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
+        raise Failure(f"{folder} compresses new files, which is not supported")
+
+    destinations = [os.path.join(folder, os.path.basename(path)) for path in sources]
+    if len({os.path.normcase(path) for path in destinations}) < len(destinations):
+        raise Failure("several of the files have the same name")
+    sizes = []
+    for source, destination in zip(sources, destinations):
+        try:
+            info = os.stat(long_path(source))
+        except OSError as exc:
+            raise Failure(f"cannot read {source}: {exc}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise Failure(f"{source} is not a file")
+        if os.path.lexists(long_path(destination)):
+            raise Failure(f"{destination} already exists")
+        sizes.append(info.st_size)
+
+    k32, cluster_size, gap = find_gap(drive, gap_start)
+    needed = [-(-size // cluster_size) for size in sizes]
+    check_fit(drive, gap, sum(needed), cluster_size)
+
+    for source, destination, size, clusters in zip(sources, destinations, sizes, needed):
+        digest = None
+        if args.dry_run:
+            target, _ = take_space(gap, clusters, args.side)
+        else:
+            print(f"copying {source} ({format_size(size)})...", flush=True)
+            try:
+                with open_volume(k32, drive) as volume:
+                    target, clusters, digest = copy_file(
+                        k32, volume, source, destination, gap, args.side, args.verify,
+                    )
+            except OSError as exc:
+                raise Failure(f"cannot copy {source}: {exc}\nFiles after it were not "
+                              "copied.") from exc
+        if clusters:
+            where = f"clusters {target}-{target + clusters - 1}"
+        else:
+            where = "no clusters, because it is empty or small enough for the MFT"
+        print(f"{'would copy' if args.dry_run else 'copied'} to {destination}, {where}",
+              flush=True)
+        if digest:
+            print(f"verified, SHA-256 {digest}", flush=True)
+        _, gap = take_space(gap, clusters, args.side)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["move"]:
         run, args = run_move, parse_move_args(argv[1:])
+    elif argv[:1] == ["copy"]:
+        run, args = run_copy, parse_copy_args(argv[1:])
     else:
         run, args = run_list, parse_list_args(argv)
     if sys.platform != "win32":
@@ -648,8 +895,8 @@ def main(argv=None):
         # Send what is still buffered to nowhere, or Python would hit the same
         # error again when it flushes stdout on exit.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        # Harmless for a list, but a move may have files left to do.
-        return 1 if run is run_move else 0
+        # Harmless for a list, but the others may have files left to do.
+        return 0 if run is run_list else 1
     return 0
 
 

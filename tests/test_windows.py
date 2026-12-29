@@ -15,10 +15,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 DRIVE = os.environ.get("GAPS_TEST_DRIVE", "")
 SCRIPT = Path(__file__).resolve().parent.parent / "gaps.py"
 CLUSTER = 4096
+
+sys.path.insert(0, str(SCRIPT.parent))
+import gaps as gaps_module  # noqa: E402
 
 
 def run(*command):
@@ -129,8 +133,8 @@ class WindowsVolumeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def assert_refused(self, message, *args):
-        result = gaps("move", *args)
+    def assert_refused(self, message, *args, command="move"):
+        result = gaps(command, *args)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr)
 
@@ -194,6 +198,120 @@ class WindowsVolumeTest(unittest.TestCase):
         sparse = self.write("sparse.bin", 64)
         self.assertEqual(run("fsutil", "sparse", "setflag", str(sparse)).returncode, 0)
         self.assert_refused("compressed or sparse", gap, sparse, "--side", "left")
+
+    def make_sources(self, **sizes):
+        """Return files of the given sizes in bytes on another drive."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.assertNotEqual(folder.name[0].upper(), DRIVE[0].upper())
+        paths = []
+        for name, size in sizes.items():
+            path = Path(folder.name) / f"{name} \u0416.bin"
+            path.write_bytes(os.urandom(size))
+            os.utime(path, (1_600_000_000, 1_600_000_000))
+            paths.append(path)
+        return paths
+
+    def copy(self, *args):
+        result = gaps("copy", *args, "--to", self.dir)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        return result.stdout
+
+    def assert_copied(self, source):
+        copy = self.dir / source.name
+        self.assertEqual(copy.read_bytes(), source.read_bytes())
+        self.assertEqual(copy.stat().st_mtime, source.stat().st_mtime)
+        return copy
+
+    def test_copy_left(self):
+        gap, start, _ = self.make_gap()
+        # Neither size is a multiple of the cluster size; the tiny file in
+        # between takes no clusters and must not leave a hole.
+        first, tiny, empty, second = self.make_sources(
+            first=30 * CLUSTER - 7, tiny=20, empty=0, second=50 * CLUSTER + 1,
+        )
+        self.copy(gap, first, "--side", "left", "--dry-run")
+        self.assertFalse((self.dir / first.name).exists())
+        output = self.copy(gap, first, tiny, empty, second, "--side", "left", "--verify")
+        for source in (first, tiny, empty, second):
+            self.assert_copied(source)
+            self.assertIn(hashlib.sha256(source.read_bytes()).hexdigest(), output)
+        self.assert_at(self.dir / first.name, start, 30)
+        self.assert_at(self.dir / second.name, start + 30, 51)
+
+    def test_copy_right(self):
+        gap, _, end = self.make_gap()
+        first, second = self.make_sources(first=30 * CLUSTER, second=50 * CLUSTER)
+        output = self.copy(gap, first, second, "--side", "right")
+        self.assertNotIn("verified", output)
+        self.assert_at(self.assert_copied(first), end - 30, 30)
+        self.assert_at(self.assert_copied(second), end - 80, 50)
+
+    def test_copy_fills_whole_gap(self):
+        # Larger than both COPY_CHUNK_BYTES and MOVE_CHUNK_CLUSTERS
+        gap, start, _ = self.make_gap(17000)
+        source, = self.make_sources(large=17000 * CLUSTER)
+        self.copy(gap, source, "--side", "right", "--verify")
+        self.assert_at(self.assert_copied(source), start, 17000)
+
+    def test_copy_refusals(self):
+        gap, _, _ = self.make_gap()
+        big, small = self.make_sources(big=200 * CLUSTER + 1, small=5 * CLUSTER)
+
+        def refused(message, *args, to=self.dir):
+            self.assert_refused(
+                message, gap, *args, "--side", "left", "--to", to, command="copy",
+            )
+
+        refused("has only", big)
+        refused("is not a file", small.parent)
+        refused("cannot read", small.parent / "missing")
+        refused("is not on", small, to=small.parent)
+        refused("cannot read", small, to=self.dir / "missing")
+        existing = self.dir / small.name
+        existing.write_text("precious")
+        refused("already exists", small)
+        self.assertEqual(existing.read_text(), "precious")
+        compressed = self.dir / "compressed"
+        compressed.mkdir()
+        self.assertEqual(run("compact", "/c", str(compressed)).returncode, 0)
+        refused("compresses new files", small, to=compressed)
+
+    def test_failed_verification_deletes_the_copy(self):
+        gap, _, _ = self.make_gap()
+        source, = self.make_sources(source=5 * CLUSTER)
+        real = gaps_module.hash_from_disk
+
+        def corrupt_then_hash(k32, path):
+            with open(path, "r+b") as file:
+                byte = file.read(1)
+                file.seek(0)
+                file.write(bytes([byte[0] ^ 1]))
+            return real(k32, path)
+
+        errors = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with mock.patch.object(gaps_module, "hash_from_disk", corrupt_then_hash), \
+                mock.patch("sys.stderr", errors), mock.patch("sys.stdout", output):
+            code = gaps_module.main(
+                ["copy", gap, str(source), "--to", str(self.dir), "--side", "left", "--verify"]
+            )
+        errors.flush()
+        self.assertEqual(code, 1)
+        self.assertIn(b"does not match", errors.buffer.getvalue())
+        self.assertFalse((self.dir / source.name).exists())
+
+    def test_new_file_overlapping_its_target(self):
+        # Windows may allocate a new file inside the gap but at the wrong spot.
+        gap, start, _ = self.make_gap()
+        path = self.write("new.bin", 100)
+        self.move(gap, path, "--side", "left")
+        k32 = gaps_module.load_kernel32()
+        for target in (start + 7, start + 100, start + 60, start):
+            with gaps_module.open_volume(k32, DRIVE) as volume:
+                gaps_module.place_new_file(k32, volume, str(path), 100, target)
+            self.assert_at(path, target, 100)
 
     def test_refuses_file_compressed_by_windows(self):
         # Windows does not offer this compression on the virtual disk, so use a
