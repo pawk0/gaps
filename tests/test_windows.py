@@ -146,9 +146,13 @@ class WindowsVolumeTest(unittest.TestCase):
         gap, start, _ = self.make_gap()
         first, second = self.write("first.bin", 30), self.make_fragmented("second.bin")
         before = fsutil_extents(first)
-        self.move(gap, first, second, "--side", "left", "--dry-run")
+        summary = (f"to move: {first} (120.00 KiB)\nto move: {second} (200.00 KiB)\n"
+                   f"into gap {gap} (800.00 KiB), leaving 480.00 KiB of it free\n")
+        result = self.move(gap, first, second, "--side", "left", "--dry-run")
+        self.assertTrue(result.stdout.startswith(summary), result.stdout)
         self.assertEqual(fsutil_extents(first), before)
-        self.move(gap, first, second, "--side", "left")
+        result = self.move(gap, first, second, "--side", "left")
+        self.assertTrue(result.stdout.startswith(summary), result.stdout)
         self.assert_at(first, start, 30)
         self.assert_at(second, start + 30, 50)
 
@@ -397,6 +401,11 @@ class WindowsVolumeTest(unittest.TestCase):
         copy = self.dir / source.name
         self.assertFalse(copy.exists())
         output = self.copy(gap, source, single, "--side", "left", "--verify")
+        # The folder's name has a character that the output may have to escape.
+        self.assertRegex(
+            output, r"^to copy: .*folder .* \(288\.01 KiB\)\nto copy: .*single .* \(12\.00 KiB\)\n"
+                    rf"into gap {gap} \(800\.00 KiB\), leaving 492\.00 KiB of it free\n",
+        )
         self.assertEqual(output.count("verified"), 7)
         self.assertEqual(sorted(path.relative_to(copy) for path in copy.rglob("*")), content)
         self.assertEqual(copy.stat().st_mtime, source.stat().st_mtime)

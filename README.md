@@ -63,6 +63,14 @@ With several files, the first one touches the chosen side and each further one
 touches the one before it. Progress is shown for large files, unless the error
 output is redirected.
 
+Before anything is moved or copied, also with `--dry-run`, a summary shows the size
+of each file or folder you named and the size of the gap:
+
+```
+to copy: D:\music (1.20 GiB)
+into gap C-1A2B-5K (2.00 GiB), leaving 818.50 MiB of it free
+```
+
 ## Development
 
 Check changes with [ruff](https://docs.astral.sh/ruff/) and

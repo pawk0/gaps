@@ -868,6 +868,19 @@ def check_fit(drive, gap, needed, cluster_size):
                       f"{format_size(gap[1] * cluster_size)}")
 
 
+def print_summary(verb, sources, sizes, drive, gap, needed, cluster_size):
+    """Print the size of each named file or folder and of the gap they go into.
+
+    sizes is [(path, bytes), ...] for everything that was found in the sources.
+    """
+    for source in sources:
+        own = [size for path, size in sizes if path.is_relative_to(source)]
+        if own:  # not if it is only another hard link to a file listed before
+            print(f"to {verb}: {source} ({format_size(sum(own))})")
+    print(f"into gap {format_gap_id(drive, gap)} ({format_size(gap[1] * cluster_size)}), "
+          f"leaving {format_size((gap[1] - needed) * cluster_size)} of it free", flush=True)
+
+
 def is_link(info):
     return bool(info.st_reparse_tag & REPARSE_TAG_NAME_SURROGATE)
 
@@ -945,7 +958,10 @@ def run_move(args):
     k32, cluster_size = find_gap(drive, gap)
 
     moves = list_moves(k32, paths)
-    check_fit(drive, gap, sum(clusters for _, _, clusters in moves), cluster_size)
+    needed = sum(clusters for _, _, clusters in moves)
+    check_fit(drive, gap, needed, cluster_size)
+    sizes = [(path, clusters * cluster_size) for path, _, clusters in moves]
+    print_summary("move", paths, sizes, drive, gap, needed, cluster_size)
 
     for path, description, size in moves:
         target, gap = take_space(gap, size, args.side)
@@ -1049,6 +1065,8 @@ def run_copy(args):
     k32, cluster_size = find_gap(drive, gap)
     needed = sum(-(-size // cluster_size) for _, _, size in entries if size is not None)
     check_fit(drive, gap, needed, cluster_size)
+    sizes = [(path, size or 0) for path, _, size in entries]
+    print_summary("copy", sources, sizes, drive, gap, needed, cluster_size)
 
     created = []
     try:
