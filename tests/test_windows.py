@@ -247,6 +247,29 @@ class WindowsVolumeTest(unittest.TestCase):
         self.assert_at(self.assert_copied(first), end - 30, 30)
         self.assert_at(self.assert_copied(second), end - 80, 50)
 
+    def test_copy_within_the_same_drive(self):
+        gap, start, end = self.make_gap()
+        first, second = self.write("first.bin", 30), self.make_fragmented("second.bin")
+        before = [fsutil_extents(path) for path in (first, second)]
+        folder = self.dir / "copies"
+        folder.mkdir()
+        for side in ("left", "right"):
+            # The original is in the same folder, so there is nowhere to copy to.
+            self.assert_refused(
+                "already exists", gap, first, "--side", side, "--to", self.dir,
+                command="copy",
+            )
+        for path, side, lcn, size in (
+            (second, "right", end - 50, 50), (first, "left", start, 30),
+        ):
+            result = gaps("copy", gap, path, "--side", side, "--to", folder, "--verify")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(self.hashes[path], result.stdout)
+            self.assertEqual((folder / path.name).read_bytes(), path.read_bytes())
+            self.assert_at(folder / path.name, lcn, size)
+        # The originals stay where they are; tearDown checks their contents.
+        self.assertEqual([fsutil_extents(path) for path in (first, second)], before)
+
     def test_copy_fills_whole_gap(self):
         # Larger than both COPY_CHUNK_BYTES and MOVE_CHUNK_CLUSTERS
         gap, start, _ = self.make_gap(17000)
