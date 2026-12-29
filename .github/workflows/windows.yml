@@ -16,6 +16,9 @@ concurrency:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix: {attempt: [1, 2, 3, 4]}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -26,7 +29,7 @@ jobs:
         shell: pwsh
         run: |
           @"
-          create vdisk file="$env:RUNNER_TEMP\gaps.vhdx" maximum=512 type=expandable
+          create vdisk file="$env:RUNNER_TEMP\gaps.vhdx" maximum=4096 type=expandable
           attach vdisk
           create partition primary
           format fs=ntfs quick label=GAPSTEST
@@ -45,6 +48,9 @@ jobs:
         run: "chkdsk T:"
 
   system-drive:
+    strategy:
+      fail-fast: false
+      matrix: {batch: [4096, 16384, 65536]}
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -54,12 +60,26 @@ jobs:
       - name: Time the listing of the system drive (read only)
         shell: python
         run: |
-          import subprocess, sys, time
-          for args in ["--no-files --top 1", "--top 1", "--top 5", "--top 50", "--top 500"]:
+          import collections, contextlib, io, sys, time
+          sys.path.insert(0, ".")
+          import gaps
+          gaps.LOOKUP_CLUSTERS_PER_CALL = ${{ matrix.batch }}
+          k32 = gaps.load_kernel32()
+          real, calls = gaps.device_control, []
+          def timed(k, h, code, data, out=None):
               start = time.time()
-              try:
-                  r = subprocess.run([sys.executable, "gaps.py", "C:", *args.split()], capture_output=True, encoding="utf-8", errors="replace", timeout=25)
-                  tail = r.stdout.splitlines()
-                  print(args, "rc", r.returncode, round(time.time() - start, 1), "s", tail[1:7], tail[-1:], r.stderr, flush=True)
-              except subprocess.TimeoutExpired:
-                  print(args, "TIMEOUT after 25 s", flush=True)
+              result = real(k, h, code, data, out)
+              if code == gaps.FSCTL_LOOKUP_STREAM_FROM_CLUSTER:
+                  calls.append((gaps.ctypes.sizeof(data) // 8 - 1, len(out), result[0], round(time.time() - start, 1)))
+                  print("-- call (clusters, buffer, error, seconds)", calls[-1], flush=True)
+              return result
+          gaps.device_control = timed
+          with gaps.open_volume(k32, "C:") as v:
+              found, total = gaps.scan_volume(k32, v)
+              for label in ("cold", "warm"):
+                  start = time.time()
+                  n = gaps.find_neighbours(k32, v, "C:", found, total)
+                  unknown = sum(x == "(unknown)" for pair in n for x in pair)
+                  print("-- batch ${{ matrix.batch }}", label, len(found), "gaps", round(time.time() - start, 1), "s", unknown, "unknown", flush=True)
+          odd = collections.Counter(x for pair in n for x in pair if ":" in x[2:] or not x.startswith(("C:", "(")))
+          print("-- odd names", ascii(odd.most_common(12)))
