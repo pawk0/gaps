@@ -87,6 +87,6 @@ Run the tests with [pytest](https://docs.pytest.org/):
 uv run --group test pytest
 ```
 
-They move and copy real files, so they are skipped unless `GAPS_TEST_DRIVE` names a
-throwaway NTFS volume labelled `GAPSTEST`, such as the virtual disk that the Windows
-workflow creates.
+Those in `tests/test_logic.py` run on any system. Those in `tests/test_windows.py` move
+and copy real files, so they are skipped unless `GAPS_TEST_DRIVE` names a throwaway NTFS
+volume labelled `GAPSTEST`, such as the virtual disk that the Windows workflow creates.
