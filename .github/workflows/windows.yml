@@ -36,7 +36,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Move files on the virtual disk
-        run: uv run python -m unittest -v tests/test_windows.py
+        run: uv run --locked --group test pytest -v tests/test_windows.py
         env:
           GAPS_TEST_DRIVE: "T:"
 
