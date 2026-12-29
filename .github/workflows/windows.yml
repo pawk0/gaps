@@ -1,0 +1,47 @@
+name: Windows
+
+# Windows runners are billed at a higher rate on private repositories, so only
+# run when something relevant changed.
+on:
+  push:
+    paths: ["gaps.py", "tests/**", "pyproject.toml", "uv.lock", ".python-version", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Create a throwaway virtual disk
+        shell: pwsh
+        run: |
+          @"
+          create vdisk file="$env:RUNNER_TEMP\gaps.vhdx" maximum=512 type=expandable
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=GAPSTEST
+          assign letter=T
+          "@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
+          diskpart /s "$env:RUNNER_TEMP\disk.txt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Move files on the virtual disk
+        run: uv run python -m unittest -v tests/test_windows.py
+        env:
+          GAPS_TEST_DRIVE: "T:"
+
+      - name: Check the virtual disk for errors
+        run: chkdsk T:
+
+      - name: List gaps on the system drive (read only)
+        run: uv run gaps.py C: --top 5
