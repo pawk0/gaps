@@ -7,6 +7,8 @@
                                                         copy a file into a gap
     gaps.py copy C-1A2B-5K D:\\music --to C:\\ --side left
                                                         copy a folder into a gap
+    gaps.py slide C-1A2B-5K --to right                  move the file on the left of
+                                                        a gap to its right end
 
 Uses the Windows defragmentation API: gaps come from the volume's cluster
 allocation bitmap, and files are moved by the file system itself, which refuses
@@ -461,6 +463,40 @@ def is_at(extents, target):
     return all(lcn == target + vcn for vcn, lcn, _ in extents)
 
 
+def order_moves(extents, target):
+    """Yield (vcn, cluster_count) for the parts of a file in the order to move them.
+
+    A file that is in one piece can overlap the clusters it is moved to. It is then
+    split so that each part only needs clusters that are free by the time it is moved.
+    """
+    size = sum(count for _, _, count in extents)
+    start = extents[0][1]
+    distance = abs(target - start)
+    if not is_at(extents, start) or distance >= size:
+        for vcn, _, count in extents:
+            yield vcn, count
+    elif distance:
+        parts = range(0, size, distance)
+        for vcn in parts if target < start else reversed(parts):
+            yield vcn, min(distance, size - vcn)
+
+
+def slide_target(extents, gap, side):
+    """Return where a file next to a gap goes to touch the opposite end of the gap.
+
+    side is the end of the gap that it goes to, so the file is on the other side.
+    """
+    start, count = gap
+    neighbour = start - 1 if side == "right" else start + count
+    if not any(lcn <= neighbour < lcn + length for _, lcn, length in extents):
+        raise Failure("the file next to the gap has changed; list the gaps again")
+    size = sum(length for _, _, length in extents)
+    if size > count and not is_at(extents, extents[0][1]):
+        raise Failure("the file is in several pieces and larger than the gap; "
+                      "move it into a larger gap first")
+    return start + count - size if side == "right" else start
+
+
 def move_file(k32, volume, path, size, target, label="moving"):
     """Move a whole file to consecutive clusters starting at target."""
     cluster_size = get_cluster_size(k32, path.drive)
@@ -470,7 +506,7 @@ def move_file(k32, volume, path, size, target, label="moving"):
         extents = read_extents(k32, handle)
         if any(lcn < 0 for _, lcn, _ in extents) or sum(e[2] for e in extents) != size:
             raise OSError("the file changed in the meantime")
-        for vcn, _, count in extents:
+        for vcn, count in order_moves(extents, target):
             for piece in move_clusters(k32, volume, handle, vcn, target + vcn, count):
                 done += piece
                 progress.update(done * cluster_size)
@@ -718,7 +754,8 @@ def parse_list_args(argv):
                     "the files on both sides. Run from an elevated (Administrator) "
                     "prompt.",
         epilog="To put files into a gap, see: %(prog)s move --help (files on the same "
-               "drive) and %(prog)s copy --help (files from anywhere)",
+               "drive) and %(prog)s copy --help (files from anywhere). To move the "
+               "file next to a gap to its other end, see: %(prog)s slide --help",
     )
     parser.add_argument("drive", type=parse_drive, help="drive to inspect, e.g. C:")
     parser.add_argument(
@@ -792,6 +829,28 @@ def parse_copy_args(argv):
         "--verify", action="store_true",
         help="read each copy back from the disk and compare its SHA-256 hash with "
              "that of the original",
+    )
+    return parser.parse_args(argv)
+
+
+def parse_slide_args(argv):
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} slide",
+        description="Move the file on one side of a gap to the other end of the gap, "
+                    "so that it touches the file there and the free space ends up on "
+                    "its other side. The file can be larger than the gap if it is in "
+                    "one piece. Only the location on the disk changes, not the path "
+                    "or the contents. Run from an elevated (Administrator) prompt.",
+    )
+    parser.add_argument("gap", type=parse_gap_id, help="gap ID from the list, e.g. C-1A2B-5K")
+    parser.add_argument(
+        "-t", "--to", dest="side", choices=["left", "right"], required=True,
+        help="direction to move in; left: the file after the gap moves to its left "
+             "end; right: the file before the gap moves to its right end",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="show what would be done, but do not move anything",
     )
     return parser.parse_args(argv)
 
@@ -875,12 +934,15 @@ def resolve_files(files):
 
 
 def find_gap(drive, gap):
-    """Check that a gap is still the same. Return (kernel32, cluster size)."""
+    """Check that a gap is still the same.
+
+    Return (kernel32, cluster size, clusters on the volume).
+    """
     try:
         k32 = load_kernel32()
         cluster_size = get_cluster_size(k32, drive)
         with open_volume(k32, drive) as volume:
-            gaps, _ = scan_volume(k32, volume)
+            gaps, total = scan_volume(k32, volume)
     except OSError as exc:
         raise drive_failure(drive, exc) from exc
     count = dict(gaps).get(gap[0])
@@ -890,7 +952,7 @@ def find_gap(drive, gap):
     if count != gap[1]:
         raise Failure(f"gap {format_gap_id(drive, gap)} has changed size from "
                       f"{gap[1]} to {count} clusters; list the gaps again")
-    return k32, cluster_size
+    return k32, cluster_size, total
 
 
 def check_fit(drive, gap, needed, cluster_size):
@@ -987,7 +1049,7 @@ def run_move(args):
         if path.drive.upper() != drive:
             raise Failure(f"{path} is not on {drive}, where gap "
                           f"{format_gap_id(drive, gap)} is")
-    k32, cluster_size = find_gap(drive, gap)
+    k32, cluster_size, _ = find_gap(drive, gap)
 
     moves = list_moves(k32, paths)
     needed = sum(clusters for _, _, clusters in moves)
@@ -1008,6 +1070,44 @@ def run_move(args):
                               "not moved.") from exc
         print(f"{'would move' if args.dry_run else 'moved'} {description} to clusters "
               f"{target}-{target + size - 1}", flush=True)
+
+
+def run_slide(args):
+    drive, gap = args.gap
+    k32, cluster_size, total = find_gap(drive, gap)
+    try:
+        with open_volume(k32, drive) as volume:
+            names = find_neighbours(k32, volume, drive, [gap], total)[0]
+    except OSError as exc:
+        raise Failure(f"cannot look up the file next to the gap: {exc}") from exc
+    origin, name = ("left", names[0]) if args.side == "right" else ("right", names[1])
+    if not name.startswith(drive + "\\"):
+        raise Failure(f"there is no file to move on the {origin} of gap "
+                      f"{format_gap_id(drive, gap)}: {name}")
+
+    path = Path(name)
+    try:
+        size = count_movable_clusters(k32, path)
+        with open_file(k32, path) as handle:
+            target = slide_target(read_extents(k32, handle), gap, args.side)
+        description = f"the index of {path}" if long_path(path).is_dir() else path
+    except OSError as exc:
+        raise Failure(f"cannot read {path}: {exc}") from exc
+    except Failure as exc:
+        raise Failure(f"cannot move {path}: {exc}") from exc
+
+    print(f"to move: {description} ({format_size(size * cluster_size)})\n"
+          f"from the {origin} of gap {format_gap_id(drive, gap)} "
+          f"({format_size(gap[1] * cluster_size)}) to its {args.side} end", flush=True)
+    if not args.dry_run:
+        try:
+            with open_volume(k32, drive) as volume:
+                move_file(k32, volume, path, size, target)
+        except OSError as exc:
+            raise Failure(f"cannot move {description}: {exc}\nIts contents are intact, "
+                          "but it may have been moved partly.") from exc
+    print(f"{'would move' if args.dry_run else 'moved'} {description} to clusters "
+          f"{target}-{target + size - 1}", flush=True)
 
 
 def list_copies(sources, folder):
@@ -1096,7 +1196,7 @@ def run_copy(args):
         raise Failure(f"{folder} compresses new files, which is not supported")
 
     entries = list_copies(sources, folder)
-    k32, cluster_size = find_gap(drive, gap)
+    k32, cluster_size, _ = find_gap(drive, gap)
     needed = sum(-(-size // cluster_size) for _, _, size in entries if size is not None)
     check_fit(drive, gap, needed, cluster_size)
     sizes = [(path, size or 0) for path, _, size in entries]
@@ -1122,6 +1222,8 @@ def main(argv=None):
         run, args = run_move, parse_move_args(argv[1:])
     elif argv[:1] == ["copy"]:
         run, args = run_copy, parse_copy_args(argv[1:])
+    elif argv[:1] == ["slide"]:
+        run, args = run_slide, parse_slide_args(argv[1:])
     else:
         run, args = run_list, parse_list_args(argv)
     if sys.platform != "win32":
@@ -1143,7 +1245,7 @@ def main(argv=None):
         return 1
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
-        if run is run_move:
+        if run in (run_move, run_slide):
             print("The file being moved is intact, but may have been moved partly.",
                   file=sys.stderr)
         return 130
