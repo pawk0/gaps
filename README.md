@@ -112,6 +112,18 @@ created first and are empty until it is their turn, the largest ones first. If c
 fails halfway, those that are still empty are deleted again. If something else uses a gap
 in the meantime, the remaining files are planned again.
 
+Each file is listed with its number, how much of all the work is done and about how long the
+rest takes. For large files, the progress line shows this too:
+
+```
+[12 of 340, 34%, 0:12:20 left] copying D:\music\live.flac (812.40 MiB)...
+copying  40%  101.20 MiB/s  0:00:04 left  (all files: 35%, 0:12:08 left)
+```
+
+The percentage is not that of the bytes alone: small files count for more than their size,
+because creating them takes time too, and with `--verify`, reading the copies back is
+included.
+
 ## Development
 
 Check changes with [ruff](https://docs.astral.sh/ruff/) and

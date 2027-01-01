@@ -93,6 +93,8 @@ LOOKUP_BUFFER_LIMIT = 512 * 1024 * 1024
 MOVE_CHUNK_CLUSTERS = 4096
 COPY_CHUNK_BYTES = 4 * 1024 * 1024
 PROGRESS_INTERVAL = 0.25  # seconds
+# Creating a small file and putting it in place takes about as long as copying this much.
+WORK_PER_FILE = 1024 * 1024
 
 # How long to search for files that fill a gap exactly. More hardly finds any.
 FILL_STEPS = 2000
@@ -566,15 +568,64 @@ def count_filled(gaps, sizes, targets):
     return len(used), sum(gaps[i][1] == clusters for i, clusters in used.items())
 
 
+class Overall:
+    """How far a command is that copies many files. Only counts the time spent on files.
+
+    passes is how often the contents of each file are gone through: twice to verify them.
+    """
+
+    def __init__(self, sizes, passes):
+        self.files = len(sizes)
+        self.passes = passes
+        self.total = sum(self.work(size) for size in sizes)
+        self.file = 0
+        self.done = 0  # by the files that are finished
+        self.done_in_file = 0  # by the passes over the current file that are finished
+        self.seconds = 0.0  # spent on the files that are finished
+        self.started = 0.0
+
+    def work(self, size):
+        return size * self.passes + WORK_PER_FILE
+
+    def start_file(self):
+        """Return a description of what is done and left before the next file."""
+        self.file += 1
+        self.done_in_file = 0
+        self.started = time.monotonic()
+        return f"{self.file} of {self.files}, {self.describe()}"
+
+    def finish_file(self, size):
+        self.seconds += time.monotonic() - self.started
+        self.done += self.work(size)
+        self.done_in_file = 0
+        self.started = time.monotonic()
+
+    def describe(self, done=0):
+        """Return the percentage and the time left. done is for the current pass."""
+        done = min(self.done + self.done_in_file + done, self.total)
+        text = f"{done * 100 // self.total}%"
+        if done:
+            seconds = self.seconds + time.monotonic() - self.started
+            text += f", {format_duration(seconds * (self.total - done) / done)} left"
+        return text
+
+
 class Progress:
     """A progress line on stderr that is updated in place and finally removed.
 
     Shows nothing if stderr is not a terminal or the work is done right away.
+
+    counted says whether this is a pass over the contents of a file, for the overall
+    progress.
     """
 
-    def __init__(self, label, total):
+    # Set while a command shows the progress of all its files too
+    overall: Overall | None = None
+
+    def __init__(self, label, total, counted=False):
         self.label = label
         self.total = total
+        self.counted = counted
         self.enabled = sys.stderr.isatty()
         self.started = self.shown = time.monotonic()
         self.width = 0
@@ -583,9 +634,16 @@ class Progress:
         return self
 
     def __exit__(self, *exc_info):
+        self.hide()
+        if self.counted and self.overall:
+            self.overall.done_in_file += self.total
+
+    def hide(self):
+        """Remove the line, so that something else can be printed in its place."""
         self.show("")
         if self.width:
             print("\r", end="", file=sys.stderr, flush=True)
+            self.width = 0
 
     def show(self, text):
         if self.enabled and (text or self.width):
@@ -594,16 +652,51 @@ class Progress:
             print("\r" + text.ljust(self.width), end="", file=sys.stderr, flush=True)
             self.width = max(self.width, len(text))
 
-    def update(self, done):
+    def is_due(self):
         now = time.monotonic()
         if now - self.shown < PROGRESS_INTERVAL:
-            return
+            return False
         self.shown = now
-        speed = done / max(now - self.started, 0.001)
-        seconds = int((self.total - done) / max(speed, 1))
-        self.show(f"{self.label} {done * 100 // max(self.total, 1):3}%  {format_size(done)} of "
-                  f"{format_size(self.total)}  {format_size(int(speed))}/s  "
-                  f"{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02} left")
+        return True
+
+    def update(self, done):
+        """Show how many bytes are done."""
+        if not self.is_due():
+            return
+        speed = done / max(self.shown - self.started, 0.001)
+        percent = f"{self.label} {done * 100 // max(self.total, 1):3}%"
+        rate = f"{format_size(int(speed))}/s"
+        left = f"{format_duration((self.total - done) / max(speed, 1))} left"
+        if self.overall:
+            # The size of the file is left out, or this would be too long for many terminals.
+            overall = self.overall.describe(done if self.counted else 0)
+            self.show(f"{percent}  {rate}  {left}  (all files: {overall})")
+        else:
+            self.show(f"{percent}  {format_size(done)} of {format_size(self.total)}  {rate}  "
+                      f"{left}")
+
+    def count(self, done):
+        """Show how many things are done, for what is not measured in bytes."""
+        if self.is_due():
+            self.show(f"{self.label} {done} of {self.total}")
+
+
+@contextmanager
+def status(text):
+    """Show what is being done, for what has no measurable progress."""
+    with Progress(text, 0) as progress:
+        progress.show(f"{text}...")
+        yield
+
+
+@contextmanager
+def overall_progress(sizes, passes):
+    """Show the progress of all files too, while files of these sizes are copied."""
+    Progress.overall = Overall(sizes, passes)
+    try:
+        yield
+    finally:
+        Progress.overall = None
 
 
 def move_clusters(k32, volume, handle, vcn, lcn, count):
@@ -785,7 +878,7 @@ def hash_from_disk(k32, path, size):
     done = 0
     with open_handle(
         k32, str(long_path(path)), GENERIC_READ, FILE_FLAG_NO_BUFFERING,
-    ) as handle, Progress("verifying", size) as progress:
+    ) as handle, Progress("verifying", size, counted=True) as progress:
         while True:
             if not k32.ReadFile(
                 handle, buffer, COPY_CHUNK_BYTES, ctypes.byref(returned), None,
@@ -899,7 +992,7 @@ def copy_file(k32, source, destination, mode, place, verify):
                 target = place(clusters)
 
                 copied = 0
-                with Progress("copying", size) as progress:
+                with Progress("copying", size, counted=True) as progress:
                     while chunk := reader.read(COPY_CHUNK_BYTES):
                         copied += len(chunk)
                         if copied > size:
@@ -961,6 +1054,11 @@ def format_size(size):
         if value < 1024 or unit == SIZE_UNITS[-1]:
             return f"{size} B" if unit == "B" else f"{value:.2f} {unit}"
         value /= 1024
+
+
+def format_duration(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02}"
 
 
 def parse_drive(text):
@@ -1415,7 +1513,9 @@ def list_copies(sources, folder):
 
 def copy_and_report(k32, source, destination, size, mode, place, verify):
     """Copy a file as copy_file does, and print what happens. Return its clusters."""
-    print(f"copying {source} ({format_size(size)})...", flush=True)
+    overall = Progress.overall
+    position = f"[{overall.start_file()}] " if overall else ""
+    print(f"{position}copying {source} ({format_size(size)})...", flush=True)
     try:
         target, clusters, digest = copy_file(k32, source, destination, mode, place, verify)
     except VerificationError as exc:
@@ -1425,6 +1525,8 @@ def copy_and_report(k32, source, destination, size, mode, place, verify):
     print_copy("copied", destination, target, clusters)
     if digest:
         print(f"verified, SHA-256 {digest}", flush=True)
+    if overall:
+        overall.finish_file(size)
     return clusters
 
 
@@ -1582,29 +1684,34 @@ def fill_gaps(args, k32, drive, entries, created, empty):
     except OSError as exc:
         raise drive_failure(drive, exc) from exc
     waiting = []
-    for source, destination, size in entries:
-        if size is None:
-            create_folder(source, destination, created)
-        elif size < record_size:
-            # Only Windows knows whether this fits into the MFT. If not, it is a single
-            # cluster, and can stay where Windows puts it.
-            def find(clusters, path=destination):
-                with open_file(k32, path) as handle:
-                    return read_extents(k32, handle)[0][1] if clusters else None
+    with Progress("creating files and folders", len(entries)) as progress:
+        for number, (source, destination, size) in enumerate(entries):
+            progress.count(number)
+            if size is None:
+                progress.hide()
+                create_folder(source, destination, created)
+            elif size < record_size:
+                # Only Windows knows whether this fits into the MFT. If not, it is a single
+                # cluster, and can stay where Windows puts it.
+                def find(clusters, path=destination):
+                    with open_file(k32, path) as handle:
+                        return read_extents(k32, handle)[0][1] if clusters else None
 
-            copy_and_report(k32, source, destination, size, "xb", find, args.verify)
-        else:
-            try:
-                long_path(destination).open("xb").close()
-            except OSError as exc:
-                raise Failure(f"cannot create {destination}: {exc}\nFiles after it "
-                              "were not copied.") from exc
-            empty.add(destination)
-            waiting.append((source, destination, size))
+                progress.hide()
+                copy_and_report(k32, source, destination, size, "xb", find, args.verify)
+            else:
+                try:
+                    long_path(destination).open("xb").close()
+                except OSError as exc:
+                    raise Failure(f"cannot create {destination}: {exc}\nFiles after it "
+                                  "were not copied.") from exc
+                empty.add(destination)
+                waiting.append((source, destination, size))
 
     try:
-        plan = FillPlan(k32, drive, {destination: -(-size // cluster_size)
-                                      for _, destination, size in waiting})
+        with status("planning where the files go"):
+            plan = FillPlan(k32, drive, {destination: -(-size // cluster_size)
+                                          for _, destination, size in waiting})
     except OSError as exc:
         raise Failure(f"cannot plan where the files go: {exc}") from exc
     print_fill(drive, plan.gaps, plan.sizes.values(), plan.targets.values())
@@ -1625,7 +1732,8 @@ def run_fill(args):
         raise Failure(f"{folder} is not on a drive with a letter")
     check_destination(folder)
 
-    entries = list_copies(sources, folder)
+    with status("listing the files"):
+        entries = list_copies(sources, folder)
     k32, cluster_size, gaps, _ = scan_drive(drive)
     sizes = [0 if size is None or size <= USUAL_LARGEST_IN_MFT else -(-size // cluster_size)
              for _, _, size in entries]
@@ -1633,7 +1741,8 @@ def run_fill(args):
     if needed > free:
         raise Failure(f"the files need {format_size(needed * cluster_size)}, but {drive} has "
                       f"only {format_size(free * cluster_size)} free")
-    targets = plan_fill(gaps, sizes)
+    with status("planning where the files go"):
+        targets = plan_fill(gaps, sizes)
     if targets is None:
         largest = max(count for _, count in gaps)
         raise Failure(
@@ -1649,7 +1758,9 @@ def run_fill(args):
             else:
                 print_copy("would copy", destination, target, clusters)
         return
-    with finished_folders() as created, placeholders() as empty:
+    copied = [size for _, _, size in entries if size is not None]
+    with finished_folders() as created, placeholders() as empty, \
+            overall_progress(copied, 2 if args.verify else 1):
         fill_gaps(args, k32, drive, entries, created, empty)
 
 

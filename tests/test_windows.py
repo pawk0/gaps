@@ -959,6 +959,31 @@ def test_copy_progress(work, make_sources, run_in_process, monkeypatch):
     assert_at(work.assert_copied(source), start, 5000)
 
 
+def test_fill_progress(work, make_source_folder, run_in_process, monkeypatch):
+    work.make_gaps(5000)
+    source = make_source_folder({
+        "large.bin": 5000 * CLUSTER, "small.bin": 3 * CLUSTER, "tiny.txt": 20,
+    })
+    monkeypatch.setattr(gaps_module, "PROGRESS_INTERVAL", 0)
+    code, output, errors = run_in_process(
+        "fill", source, "--to", work.dir, "--verify", terminal=True,
+    )
+    assert code == 0, errors
+    for text in "listing the files...", "planning where the files go...":
+        assert f"\r{text}" in errors
+    assert re.search(r"\rcreating files and folders \d of 4", errors)
+    # About half of the work is to copy, and the other half to verify.
+    for label, percent in ("copying", r"[45]\d"), ("verifying", r"9\d"):
+        assert re.search(
+            rf"\r{label} 100%  \S+ \S+/s  0:00:00 left  "
+            rf"\(all files: {percent}%, 0:00:\d\d left\)", errors), errors
+    assert re.search(r"\r +\r$", errors)
+    # The tiny file is copied first, as it does not go into a gap, and then the largest one.
+    copied = re.findall(r"^\[(\d of 3), \d+%.*\] copying .*?([^\\]+) \(", output, re.MULTILINE)
+    assert copied == [("1 of 3", "tiny.txt"), ("2 of 3", "large.bin"), ("3 of 3", "small.bin")]
+    assert gaps_module.Progress.overall is None
+
+
 def test_move_progress(work, run_in_process, monkeypatch):
     gap, start, _ = work.make_gap(10000)
     path = work.write("large.bin", 10000)
