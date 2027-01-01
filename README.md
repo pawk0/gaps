@@ -78,8 +78,20 @@ contain symbolic links or junctions are refused. If copying fails halfway, the
 files that were already finished are kept.
 
 With several files, the first one touches the chosen side and each further one
-touches the one before it. Progress is shown for large files, unless the error
-output is redirected.
+touches the one before it.
+
+With more than one file, each is listed with its number, how much of all the work is done
+and about how long the rest takes. For large files, a progress line shows this too, unless
+the error output is redirected:
+
+```
+[12 of 340, 34%, 0:12:20 left] copying D:\music\live.flac (812.40 MiB)...
+copying  40%  101.20 MiB/s  0:00:04 left  (all files: 35%, 0:12:08 left)
+```
+
+The percentage is not that of the bytes alone: small files count for more than their size,
+because putting them in place takes time too, and with `--verify`, reading the copies back
+is included.
 
 Before anything is moved or copied, also with `--dry-run`, a summary shows the size
 of each file or folder you named and the size of the gap:

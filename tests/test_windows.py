@@ -959,6 +959,31 @@ def test_copy_progress(work, make_sources, run_in_process, monkeypatch):
     assert_at(work.assert_copied(source), start, 5000)
 
 
+def test_fill_progress(work, make_source_folder, run_in_process, monkeypatch):
+    work.make_gaps(5000)
+    source = make_source_folder({
+        "large.bin": 5000 * CLUSTER, "small.bin": 3 * CLUSTER, "tiny.txt": 20,
+    })
+    monkeypatch.setattr(gaps_module, "PROGRESS_INTERVAL", 0)
+    code, output, errors = run_in_process(
+        "fill", source, "--to", work.dir, "--verify", terminal=True,
+    )
+    assert code == 0, errors
+    for text in "listing the files...", "planning where the files go...":
+        assert f"\r{text}" in errors
+    assert re.search(r"\rcreating files and folders \d of 4", errors)
+    # About half of the work is to copy, and the other half to verify.
+    for label, percent in ("copying", r"[45]\d"), ("verifying", r"9\d"):
+        assert re.search(
+            rf"\r{label} 100%  \S+ \S+/s  0:00:00 left  "
+            rf"\(all files: {percent}%, 0:00:\d\d left\)", errors), errors
+    assert re.search(r"\r +\r$", errors)
+    # The tiny file is copied first, as it does not go into a gap, and then the largest one.
+    copied = re.findall(r"^\[(\d of 3), \d+%.*\] copying .*?([^\\]+) \(", output, re.MULTILINE)
+    assert copied == [("1 of 3", "tiny.txt"), ("2 of 3", "large.bin"), ("3 of 3", "small.bin")]
+    assert gaps_module.Progress.overall is None
+
+
 def test_move_progress(work, run_in_process, monkeypatch):
     gap, start, _ = work.make_gap(10000)
     path = work.write("large.bin", 10000)
@@ -972,6 +997,60 @@ def test_move_progress(work, run_in_process, monkeypatch):
     assert re.search(r"\r +\r$", errors)
     assert "%" not in output
     assert_at(path, start, 10000)
+
+
+@pytest.mark.parametrize("command", ["move", "copy"])
+def test_progress_of_several_files(
+    work, make_sources, run_in_process, monkeypatch, command,
+):
+    gap, start, _ = work.make_gap(600)
+    if command == "move":
+        files = [work.write("large.bin", 500), work.write("small.bin", 3)]
+        args = files
+    else:
+        files = make_sources(large=500 * CLUSTER, small=3 * CLUSTER)
+        args = [*files, "--to", work.dir]
+    monkeypatch.setattr(gaps_module, "PROGRESS_INTERVAL", 0)
+    code, output, errors = run_in_process(command, gap, *args, "--side", "left", terminal=True)
+    assert code == 0, errors
+    assert "\rlisting the files..." in errors
+    if command == "move":
+        assert "\rreading where the files are 0 of 1" in errors
+    verb = {"move": "moving", "copy": "copying"}[command]
+    assert re.search(
+        rf"\r{verb} 100%  \S+ \S+/s  0:00:00 left  \(all files: 49%, 0:00:\d\d left\)",
+        errors), errors
+    assert re.search(r"\r +\r$", errors)
+    assert f"[1 of 2, 0%] {verb} {files[0]} (" in output
+    assert re.search(rf"^\[2 of 2, 74%, 0:00:\d\d left\] {verb} ", output, re.MULTILINE), output
+    paths = files if command == "move" else [work.assert_copied(file) for file in files]
+    assert_at(paths[0], start, 500)
+    assert_at(paths[1], start + 500, 3)
+
+
+def test_slide_progress(work, run_in_process, monkeypatch):
+    gap, _, end = work.make_gap()
+    monkeypatch.setattr(gaps_module, "PROGRESS_INTERVAL", 0)
+    code, _, errors = run_in_process("slide", gap, "--to", "right", terminal=True)
+    assert code == 0, errors
+    assert "\rlooking up the file next to the gap..." in errors
+    assert "\rmoving 100%" in errors
+    assert "all files" not in errors
+    assert re.search(r"\r +\r$", errors)
+    assert_at(work.dir / "left \u0416.bin", end - 50, 50)
+
+
+def test_list_progress(work, run_in_process, monkeypatch):
+    gap, _, _ = work.make_gap()
+    monkeypatch.setattr(gaps_module, "PROGRESS_INTERVAL", 0)
+    monkeypatch.setattr(gaps_module, "LOOKUP_CLUSTERS_PER_CALL", 1)
+    code, output, errors = run_in_process(DRIVE, "--min-size", "800K", terminal=True)
+    assert code == 0, errors
+    assert re.search(r"\rlooking up clusters 1 of \d+  \d+:\d\d:\d\d left", errors), errors
+    assert re.search(r"\r +\r$", errors)
+    # Looking up one cluster at a time still finds the files.
+    assert gap in output
+    assert str(work.dir / "right.bin") in output
 
 
 def test_new_file_overlapping_its_target(work):

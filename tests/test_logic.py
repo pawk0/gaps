@@ -428,6 +428,95 @@ def test_progress_does_not_wrap(capsys, clock, set_terminal):
         assert capsys.readouterr().err == "\rcopying  50%  50 B "
 
 
+def test_progress_can_be_hidden(capsys, clock, set_terminal):
+    set_terminal(80)
+    with gaps.Progress("creating files", 400) as progress:
+        progress.count(1)
+        progress.hide()
+        assert capsys.readouterr().err == ""  # nothing to hide yet
+        clock.now += 1
+        progress.count(12)
+        line = "\rcreating files 12 of 400"
+        assert capsys.readouterr().err == line
+        progress.hide()
+        assert capsys.readouterr().err == "\r" + " " * (len(line) - 1) + "\r"
+    assert capsys.readouterr().err == ""
+
+
+def test_progress_with_estimate(capsys, clock, set_terminal):
+    set_terminal(80)
+    with gaps.Progress("looking up clusters", 400) as progress:
+        clock.now += 30
+        progress.count(100, estimate=True)
+        assert capsys.readouterr().err == "\rlooking up clusters 100 of 400  0:01:30 left"
+
+
+def test_status(capsys, set_terminal):
+    set_terminal(80)
+    with gaps.status("planning"):
+        assert capsys.readouterr().err == "\rplanning..."
+    assert capsys.readouterr().err == "\r           \r"
+
+
+def test_overall_progress(capsys, clock, set_terminal, monkeypatch):
+    set_terminal(80)
+    mib = 1024**2
+    monkeypatch.setattr(gaps, "WORK_PER_FILE", mib)
+    # Each is gone through twice, so this is 2 * 49 + 1 and 2 * 0 + 1 MiB of work.
+    with gaps.overall_progress([49 * mib, 0], 2):
+        overall = gaps.Progress.overall
+        assert overall
+        clock.now += 1000  # what happens before the first file does not count
+        assert gaps.start_file() == "[1 of 2, 0%] "
+        with gaps.Progress("reserving space", 49 * mib) as progress:
+            clock.now += 1
+            progress.update(49 * mib)
+        assert "(all files: 0%)" in capsys.readouterr().err
+        with gaps.Progress("copying", 49 * mib, counted=True) as progress:
+            clock.now += 4
+            progress.update(20 * mib)
+            assert capsys.readouterr().err == (
+                "\rcopying  40%  5.00 MiB/s  0:00:05 left  (all files: 20%, 0:00:20 left)")
+        with gaps.Progress("verifying", 49 * mib, counted=True) as progress:
+            clock.now += 5
+            progress.update(mib)
+        assert "verifying   2%" in (line := capsys.readouterr().err)
+        assert "(all files: 50%, 0:00:10 left)" in line
+        clock.now += 89
+        gaps.finish_file(49 * mib)
+        clock.now += 1000  # nor what happens between files
+        assert gaps.start_file() == "[2 of 2, 99%, 0:00:01 left] "
+        gaps.finish_file(0)
+        assert overall.describe() == "100%, 0:00:00 left"
+    assert gaps.Progress.overall is None
+
+
+def test_no_overall_progress_for_a_single_file(capsys, clock, set_terminal):
+    set_terminal(80)
+    with gaps.overall_progress([100], 1):
+        assert gaps.start_file() == ""
+        with gaps.Progress("copying", 100, counted=True) as progress:
+            clock.now += 1
+            progress.update(50)
+        assert "50 B of 100 B" in (line := capsys.readouterr().err)
+        assert "all files" not in line
+        gaps.finish_file(100)
+
+
+def test_overall_progress_when_a_file_grows(clock):
+    overall = gaps.Overall([10], 1)
+    overall.start_file()
+    clock.now += 1
+    assert overall.describe(10**9) == "100%, 0:00:00 left"
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [
+    (0, "0:00:00"), (59.9, "0:00:59"), (3661, "1:01:01"), (360_000, "100:00:00"),
+])
+def test_format_duration(seconds, expected):
+    assert gaps.format_duration(seconds) == expected
+
+
 @pytest.mark.parametrize("columns", [None, 80])
 def test_progress_shows_nothing(capsys, clock, set_terminal, columns):
     """Without a terminal, or if the work is done right away."""
