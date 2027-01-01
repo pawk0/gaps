@@ -998,7 +998,15 @@ def test_new_file_when_there_is_hardly_any_free_space(work, monkeypatch):
             for vcn, lcn in (0, start + 150), (50, start), (0, start + 50):
                 list(gaps_module.move_clusters(k32, volume, handle, vcn, lcn, 50))
         assert [extent[1] for extent in fsutil_extents(path)] == [start + 50, start]
-        monkeypatch.setattr(gaps_module, "scan_volume", lambda *_: ([(start + 150, 20)], 0))
+        # Of the clusters that are free at the time, only show those in a small area.
+        real = gaps_module.scan_volume
+
+        def scan_small_area(k32, volume):
+            free, total = real(k32, volume)
+            parts = [(max(lcn, start), min(lcn + count, start + 120)) for lcn, count in free]
+            return [(first, end - first) for first, end in parts if first < end], total
+
+        monkeypatch.setattr(gaps_module, "scan_volume", scan_small_area)
         gaps_module.place_new_file(k32, volume, path, 100, start)
         assert_at(path, start, 100)
         gaps_module.place_new_file(k32, volume, path, 100, start + 7)
