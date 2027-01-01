@@ -6,6 +6,7 @@ import io
 import random
 import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -137,6 +138,130 @@ def test_slide_target():
     for side in ("left", "right"):
         with pytest.raises(gaps.Failure, match="has changed"):
             gaps.slide_target([(0, 500, 10)], gap, side)
+
+
+def plan_fill(spaces, sizes):
+    """Plan for gaps of these sizes, check the plan and return the sizes in each gap."""
+    found = []
+    start = 10
+    for space in spaces:
+        found.append((start, space))
+        start += space + 1
+    targets = gaps.plan_fill(found, sizes)
+    if targets is None:
+        return None
+    contents = []
+    placed = 0
+    for start, space in found:
+        files = sorted(
+            (target, size) for target, size in zip(targets, sizes, strict=True)
+            if target is not None and start <= target < start + space
+        )
+        # They follow each other without space in between, from the start of the gap.
+        for target, size in files:
+            assert target == start
+            start += size
+        contents.append([size for _, size in files])
+        assert sum(contents[-1]) <= space
+        placed += len(files)
+    assert placed == sum(size > 0 for size in sizes)
+    assert all((target is None) == (not size) for target, size in zip(targets, sizes, strict=True))
+    used = [(sum(content), space) for content, space in zip(contents, spaces, strict=True)]
+    assert gaps.count_filled(found, sizes, targets) == (
+        sum(size > 0 for size, _ in used), sum(size == space for size, space in used))
+    return contents
+
+
+@pytest.mark.parametrize(("spaces", "sizes", "expected"), [
+    ([], [], []),
+    ([5], [], [[]]),
+    ([5], [0, 0], [[]]),
+    # One file for a gap, several files for a gap
+    ([100, 7, 9], [9, 7], [[], [7], [9]]),
+    ([100, 7, 9], [4, 9, 3], [[], [4, 3], [9]]),
+    ([100, 10], [5, 2, 2, 1], [[], [5, 2, 2, 1]]),
+    # Not the largest file that fits, if others fill the gap
+    ([100, 10], [9, 6, 4], [[9], [6, 4]]),
+    # As many gaps as possible, so the small ones
+    ([12, 4, 4, 4], [4, 4, 4], [[], [4], [4], [4]]),
+    # What fills no gap goes where it leaves the least space.
+    ([100, 20, 12], [11], [[], [], [11]]),
+    # Filling the gap of 100 with 70 + 30 would leave no space for the file of 90.
+    ([100, 73], [90, 70, 30], None),
+    ([100, 73, 31], [90, 70, 30], [[90], [70], [30]]),
+    # Files that were listed together stay together.
+    ([8, 8], [3, 5, 5, 3], [[3, 5], [5, 3]]),
+    ([6], [1, 3, 2], [[1, 3, 2]]),
+    # Does not fit in one piece, or not at all
+    ([5, 5], [6], None),
+    ([5, 5], [4, 4, 2], None),
+    ([], [1], None),
+])
+def test_plan_fill(spaces, sizes, expected):
+    assert plan_fill(spaces, sizes) == expected
+
+
+def test_plan_fill_finds_what_is_possible():
+    # The gaps are cut into files, so all of them can be filled.
+    rng = random.Random(0)
+    full = total = 0
+    for _ in range(300):
+        spaces = [rng.randint(1, 60) for _ in range(rng.randint(1, 30))]
+        sizes = []
+        for space in spaces:
+            while space:
+                sizes.append(rng.randint(1, space))
+                space -= sizes[-1]
+        rng.shuffle(sizes)
+        contents = plan_fill(spaces, sizes)
+        # It is not always found, as that could take forever.
+        if contents:
+            full += len(spaces)
+        total += len(spaces)
+    assert full > total * 0.9
+
+
+def test_plan_fill_of_large_gaps():
+    # Many files in one gap, more than Python could handle with a recursive function
+    rng = random.Random(0)
+    sizes = [rng.randint(1, 50) for _ in range(50_000)]
+    contents = plan_fill([10_000_000, 1_000_000, *range(1, 500)], sizes)
+    assert contents
+    assert [sum(content) for content in contents[1:]] == [1_000_000, *range(1, 500)]
+
+
+def test_find_exact_fill_gives_up():
+    # There is no solution, and far too many combinations to try them all.
+    sizes = list(range(2, 2000, 2))
+    counts = dict.fromkeys(sizes, 3)
+    assert gaps.find_exact_fill(100_001, sizes, counts, float("inf")) is None
+    assert counts == dict.fromkeys(sizes, 3)
+
+
+def test_join_runs():
+    assert gaps.join_runs([]) == []
+    assert gaps.join_runs([(20, 5), (0, 3), (3, 4), (25, 1)]) == [(0, 7), (20, 6)]
+
+
+@pytest.mark.parametrize(("extents", "expected"), [
+    ([], [(100, 10)]),
+    ([(0, 50, 50), (50, 110, 5)], [(100, 10)]),
+    ([(0, 95, 7), (7, 104, 2), (9, 108, 9)], [(102, 2), (106, 2)]),
+    ([(0, 104, 2), (2, 100, 1)], [(101, 3), (106, 4)]),
+    ([(0, 90, 30)], []),
+    ([(0, 105, 5), (5, 100, 5)], []),
+])
+def test_free_parts(extents, expected):
+    assert gaps.free_parts(100, 10, extents) == expected
+
+
+def test_parse_fill_args(capsys):
+    args = gaps.parse_fill_args(["a", "b", "--to", "c"])
+    assert args.files == [Path("a"), Path("b")]
+    assert (args.to, args.verify, args.dry_run) == (Path("c"), False, False)
+    with pytest.raises(SystemExit):
+        gaps.parse_fill_args(["a"])
+    assert "--to" in capsys.readouterr().err
 
 
 def test_parse_slide_args(capsys):
