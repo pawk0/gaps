@@ -7,6 +7,8 @@
                                                         copy a file into a gap
     gaps.py copy C-1A2B-5K D:\\music --to C:\\ --side left
                                                         copy a folder into a gap
+    gaps.py fill D:\\music --to C:\\                     copy a folder so that it fills
+                                                        as many gaps as possible
     gaps.py slide C-1A2B-5K --to right                  move the file on the left of
                                                         a gap to its right end
 
@@ -34,6 +36,8 @@ import stat
 import struct
 import sys
 import time
+from bisect import bisect_left, bisect_right, insort
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
@@ -49,6 +53,7 @@ FILE_END_OF_FILE_INFO = 6
 REPARSE_TAG_NAME_SURROGATE = 0x20000000  # set for symbolic links and junctions
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+FSCTL_GET_NTFS_VOLUME_DATA = 0x00090064
 FSCTL_GET_VOLUME_BITMAP = 0x0009006F
 FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
 FSCTL_MOVE_FILE = 0x00090074
@@ -59,6 +64,10 @@ ERROR_HANDLE_EOF = 38
 ERROR_INSUFFICIENT_BUFFER = 122
 ERROR_MORE_DATA = 234
 
+# NTFS_VOLUME_DATA_BUFFER: five LARGE_INTEGERs, DWORD BytesPerSector, BytesPerCluster,
+# BytesPerFileRecordSegment and more
+VOLUME_DATA_BYTES = 96
+RECORD_SIZE_OFFSET = 48
 # VOLUME_BITMAP_BUFFER header: LARGE_INTEGER StartingLcn, BitmapSize
 BITMAP_HEADER = struct.Struct("<qq")
 BITMAP_CHUNK_BYTES = 1024 * 1024
@@ -84,6 +93,13 @@ LOOKUP_BUFFER_LIMIT = 512 * 1024 * 1024
 MOVE_CHUNK_CLUSTERS = 4096
 COPY_CHUNK_BYTES = 4 * 1024 * 1024
 PROGRESS_INTERVAL = 0.25  # seconds
+
+# How long to search for files that fill a gap exactly. More hardly finds any.
+FILL_STEPS = 2000
+# How often to look for another place for a file if something else took its clusters
+FILL_ATTEMPTS = 5
+# About the largest file that NTFS stores in the MFT, for --dry-run
+USUAL_LARGEST_IN_MFT = 700
 
 BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -151,6 +167,15 @@ def get_cluster_size(k32, drive):
     ):
         raise ctypes.WinError(ctypes.get_last_error())
     return sectors.value * sector_size.value
+
+
+def get_record_size(k32, volume):
+    """Return the size in bytes of the records in the MFT, or 0 if there is no MFT."""
+    out = ctypes.create_string_buffer(VOLUME_DATA_BYTES)
+    error, _ = device_control(
+        k32, volume, FSCTL_GET_NTFS_VOLUME_DATA, ctypes.c_longlong(0), out,
+    )
+    return 0 if error else struct.unpack_from("<I", out, RECORD_SIZE_OFFSET)[0]
 
 
 @contextmanager
@@ -401,6 +426,146 @@ def take_space(gap, size, side):
     return start + count - size, (start, count - size)
 
 
+def find_exact_fill(space, sizes, counts, most):
+    """Return the sizes of at most `most` files that fill a gap exactly, or None.
+
+    sizes are the different sizes that there are, in ascending order, and counts says
+    how many files have each. Prefers large files, as small ones are more useful for
+    other gaps. Gives up after a while, so None does not prove that there are none.
+    """
+    chosen = []  # positions in sizes, never ascending
+    used = Counter()
+    failed = set()  # what was left to fill, and with which files, when nothing was found
+    i = len(sizes) - 1
+    for _ in range(FILL_STEPS):
+        i = min(i, bisect_right(sizes, space) - 1)
+        if i >= 0 and sizes[i] == space and counts[space] > used[i]:
+            return [sizes[j] for j in chosen] + [space]
+        state = space, i, used[i]
+        if i < 0 or len(chosen) + 1 >= most or state in failed:
+            # Go on without the last one, and without others of the same size in its place.
+            if not chosen:
+                return None
+            i = chosen.pop()
+            used[i] -= 1
+            space += sizes[i]
+            failed.add((space, i, used[i]))
+            i -= 1
+        elif counts[sizes[i]] > used[i]:
+            chosen.append(i)
+            used[i] += 1
+            space -= sizes[i]
+        else:
+            i -= 1
+    return None
+
+
+def fill_exactly(spaces, contents, counts):
+    """Fill as many gaps as possible completely, and remove the files used from counts.
+
+    spaces is what is free in each gap, and contents the sizes of the files in it. Both
+    are updated.
+    """
+    sizes = sorted(counts)
+    total = sum(size * count for size, count in counts.items())
+    # One file that fills a gap on its own is always the right choice: whatever else would
+    # be in that gap fits where the file would be. After that, the fewer files the better,
+    # and small gaps first, as they leave more files for the others.
+    for most in 1, 2, float("inf"):
+        hopeless = 0
+        for i in sorted(range(len(spaces)), key=spaces.__getitem__):
+            space = spaces[i]
+            if space > total:
+                break
+            if space == hopeless:  # which is also so for gaps that are full
+                continue
+            found = find_exact_fill(space, sizes, counts, most)
+            if not found:
+                hopeless = space
+                continue
+            for size in found:
+                counts[size] -= 1
+                if not counts[size]:
+                    del counts[size], sizes[bisect_left(sizes, size)]
+            contents[i] += found
+            spaces[i] = 0
+            total -= space
+
+
+def fill_tightly(spaces, contents, sizes):
+    """Put each file, largest first, where it leaves the least space.
+
+    Return the size of the first one that does not fit anywhere, or None.
+    """
+    free = sorted((space, i) for i, space in enumerate(spaces) if space)
+    for size in sorted(sizes, reverse=True):
+        position = bisect_left(free, (size, 0))
+        if position == len(free):
+            return size
+        space, i = free.pop(position)
+        contents[i].append(size)
+        spaces[i] = space - size
+        if space > size:
+            insort(free, (space - size, i))
+    return None
+
+
+def plan_fill(gaps, sizes):
+    """Return the cluster where each file goes, so that as few gaps as possible are left.
+
+    Each file stays in one piece. It is None for files without clusters. The result is
+    None instead of a list if no way was found to fit all files in.
+    """
+    # Filling gaps exactly can use up the space that a large file needs. If so, try again
+    # with the large files put in place first, each time including smaller ones.
+    large_from = None
+    while True:
+        spaces = [count for _, count in gaps]
+        contents = [[] for _ in gaps]
+        large = [size for size in sizes if large_from and size >= large_from]
+        if fill_tightly(spaces, contents, large):
+            return None
+        counts = Counter(size for size in sizes if size)
+        counts.subtract(large)
+        counts = +counts
+        fill_exactly(spaces, contents, counts)
+        problem = fill_tightly(spaces, contents, counts.elements())
+        if not problem:
+            break
+        large_from = min(problem, large_from // 2) if large_from else problem
+
+    # Keep files together that were listed together, as far as their sizes allow.
+    waiting = defaultdict(deque)
+    for file, size in enumerate(sizes):
+        waiting[size].append(file)
+    targets = [None] * len(sizes)
+    for (start, _), content in zip(gaps, contents, strict=True):
+        for file in sorted(waiting[size].popleft() for size in content):
+            targets[file] = start
+            start += sizes[file]
+    return targets
+
+
+def join_runs(runs):
+    """Return [(first_lcn, cluster_count), ...] in disk order, with adjacent ones joined."""
+    joined = []
+    for start, count in sorted(runs):
+        if joined and sum(joined[-1]) == start:
+            joined[-1] = joined[-1][0], joined[-1][1] + count
+        else:
+            joined.append((start, count))
+    return joined
+
+
+def count_filled(gaps, sizes, targets):
+    """Return how many gaps the files of a plan are in, and how many of those are full."""
+    used = Counter()
+    for size, target in zip(sizes, targets, strict=True):
+        if size:
+            used[bisect_right(gaps, (target, float("inf"))) - 1] += size
+    return len(used), sum(gaps[i][1] == clusters for i, clusters in used.items())
+
+
 class Progress:
     """A progress line on stderr that is updated in place and finally removed.
 
@@ -497,12 +662,12 @@ def slide_target(extents, gap, side):
     return start + count - size if side == "right" else start
 
 
-def move_file(k32, volume, path, size, target, label="moving"):
+def move_file(k32, volume, path, size, target):
     """Move a whole file to consecutive clusters starting at target."""
     cluster_size = get_cluster_size(k32, path.drive)
     done = 0
     with open_file(k32, path) as handle, \
-            Progress(label, size * cluster_size) as progress:
+            Progress("moving", size * cluster_size) as progress:
         extents = read_extents(k32, handle)
         if any(lcn < 0 for _, lcn, _ in extents) or sum(e[2] for e in extents) != size:
             raise OSError("the file changed in the meantime")
@@ -514,10 +679,26 @@ def move_file(k32, volume, path, size, target, label="moving"):
             raise OSError("the file did not end up in one piece in the gap")
 
 
+def free_parts(start, count, extents):
+    """Return [(first_lcn, cluster_count), ...] for the clusters not used by a file."""
+    parts = []
+    end = start + count
+    for lcn, length in sorted((lcn, length) for _, lcn, length in extents):
+        if start < min(lcn, end):
+            parts.append((start, min(lcn, end) - start))
+        start = max(start, lcn + length)
+    if start < end:
+        parts.append((start, end - start))
+    return parts
+
+
 def move_out_of_the_way(k32, volume, handle, extents, start, end):
-    """Move the parts of a file that lie in clusters start to end elsewhere."""
+    """Move the parts of a file that lie in clusters start to end elsewhere.
+
+    Return whether there was enough free space for all of them.
+    """
     if not any(lcn < end and lcn + count > start for _, lcn, count in extents):
-        return
+        return True
     free = []
     for lcn, count in scan_volume(k32, volume)[0]:
         for first, last in (lcn, min(lcn + count, start)), (max(lcn, end), lcn + count):
@@ -528,8 +709,7 @@ def move_out_of_the_way(k32, volume, handle, extents, start, end):
         first, last = max(lcn, start), min(lcn + count, end)
         while first < last:
             if not free:
-                raise OSError("there is not enough free space outside the gap to "
-                              "arrange the file")
+                return False
             space, target = free.pop()
             piece = min(space, last - first)
             for _ in move_clusters(k32, volume, handle, vcn + first - lcn, target, piece):
@@ -537,6 +717,7 @@ def move_out_of_the_way(k32, volume, handle, extents, start, end):
             if space > piece:
                 free.append((space - piece, target + piece))
             first += piece
+    return True
 
 
 def place_new_file(k32, volume, path, size, target):
@@ -544,12 +725,27 @@ def place_new_file(k32, volume, path, size, target):
 
     Windows chooses where a new file goes, which can be inside the gap.
     """
-    with open_file(k32, path) as handle:
-        extents = read_extents(k32, handle)
-        if is_at(extents, target):
-            return
-        move_out_of_the_way(k32, volume, handle, extents, target, target + size)
-    move_file(k32, volume, path, size, target, label="reserving space")
+    cluster_size = get_cluster_size(k32, path.drive)
+    done = 0
+    with open_file(k32, path) as handle, \
+            Progress("reserving space", size * cluster_size) as progress:
+        # Once is enough, unless there is little free space outside the target. Each time,
+        # more of the file gets to where it stays.
+        while not is_at(extents := read_extents(k32, handle), target):
+            wrong = [extent for extent in extents if extent[1] != target + extent[0]]
+            move_out_of_the_way(k32, volume, handle, wrong, target, target + size)
+            before, extents = extents, read_extents(k32, handle)
+            for vcn, lcn, count in extents:
+                if lcn == target + vcn:
+                    continue
+                for first, length in free_parts(target + vcn, count, extents):
+                    for piece in move_clusters(
+                        k32, volume, handle, first - target, first, length,
+                    ):
+                        done += piece
+                        progress.update(done * cluster_size)
+            if read_extents(k32, handle) == before:
+                raise OSError("there is not enough free space to arrange the file")
 
 
 def keep_folder_out_of_gap(k32, volume, folder, gap):
@@ -560,9 +756,11 @@ def keep_folder_out_of_gap(k32, volume, folder, gap):
     """
     start, count = gap
     with open_file(k32, folder) as handle:
-        move_out_of_the_way(
+        if not move_out_of_the_way(
             k32, volume, handle, read_extents(k32, handle), start, start + count,
-        )
+        ):
+            raise OSError(f"there is not enough free space outside the gap for the index of "
+                          f"{folder}")
 
 
 def set_file_size(k32, file, size):
@@ -632,28 +830,73 @@ def copy_dates(source, destination):
         print(f"warning: cannot copy the dates of {source}: {exc}", file=sys.stderr)
 
 
-def copy_file(k32, volume, source, destination, gap, side, verify):
+class FillPlan:
+    """Where to put files so that they fill gaps, for those that are not there yet."""
+
+    def __init__(self, k32, drive, sizes):
+        self.k32 = k32
+        self.drive = drive
+        self.sizes = dict(sizes)  # {path: clusters}
+        self.update()
+
+    def update(self, extents=()):
+        """Plan again with the gaps that there are now.
+
+        extents are those of a file that has clusters already, but not where it should go.
+        """
+        with open_volume(self.k32, self.drive) as volume:
+            free, _ = scan_volume(self.k32, volume)
+        self.gaps = join_runs(free + [(lcn, count) for _, lcn, count in extents])
+        targets = plan_fill(self.gaps, list(self.sizes.values()))
+        if targets is None:
+            raise OSError("the files no longer fit into the gaps in one piece each")
+        self.targets = dict(zip(self.sizes, targets, strict=True))
+
+    def place(self, path, clusters):
+        """Move a new file to where it should go and return its first cluster."""
+        changed = clusters != self.sizes[path]  # since the plan was made
+        self.sizes[path] = clusters
+        attempts = FILL_ATTEMPTS
+        while True:
+            if changed:
+                with open_file(self.k32, path) as handle:
+                    self.update(read_extents(self.k32, handle))
+            target = self.targets[path]
+            try:
+                if clusters:
+                    with open_volume(self.k32, self.drive) as volume:
+                        place_new_file(self.k32, volume, path, clusters, target)
+                del self.sizes[path]
+                return target
+            except OSError:
+                # Something else may have taken the clusters in the meantime.
+                attempts -= 1
+                if not attempts:
+                    raise
+                changed = True
+
+
+def copy_file(k32, source, destination, mode, place, verify):
     """Copy a file into a gap. Return (target or None, clusters, hash or None).
 
     The clusters are allocated and moved into the gap before anything is
     written, so the contents are only written once. The target is None if the
     file is so small that Windows stores it in the MFT.
+
+    mode is "xb" to create the copy, or "r+b" if there already is an empty file for it.
+    place(clusters) is called to move the copy into the gap and returns the target.
     """
     digest = hashlib.sha256() if verify else None
     with long_path(source).open("rb") as reader:
         size = os.fstat(reader.fileno()).st_size
-        with long_path(destination).open("xb") as writer:
+        with long_path(destination).open(mode) as writer:
+            if os.fstat(writer.fileno()).st_size:
+                raise FileExistsError(f"something else has written to {destination}")
             try:
-                keep_folder_out_of_gap(k32, volume, destination.parent, gap)
                 set_file_size(k32, writer, size)
                 with open_file(k32, destination) as handle:
                     clusters = sum(count for _, _, count in read_extents(k32, handle))
-                target = None
-                if clusters:
-                    if clusters > gap[1]:
-                        raise OSError("the file does not fit in the gap")
-                    target, _ = take_space(gap, clusters, side)
-                    place_new_file(k32, volume, destination, clusters, target)
+                target = place(clusters)
 
                 copied = 0
                 with Progress("copying", size) as progress:
@@ -754,7 +997,8 @@ def parse_list_args(argv):
                     "the files on both sides. Run from an elevated (Administrator) "
                     "prompt.",
         epilog="To put files into a gap, see: %(prog)s move --help (files on the same "
-               "drive) and %(prog)s copy --help (files from anywhere). To move the "
+               "drive) and %(prog)s copy --help (files from anywhere). To copy files "
+               "into as many gaps as possible, see: %(prog)s fill --help. To move the "
                "file next to a gap to its other end, see: %(prog)s slide --help",
     )
     parser.add_argument("drive", type=parse_drive, help="drive to inspect, e.g. C:")
@@ -821,14 +1065,38 @@ def parse_copy_args(argv):
                     "are not. Run from an elevated (Administrator) prompt.",
     )
     add_gap_arguments(parser, "copy", "file or folder to copy")
-    parser.add_argument(
-        "-t", "--to", required=True, type=Path, metavar="FOLDER",
-        help="existing folder for the copies, on the same drive as the gap",
-    )
+    add_copy_arguments(parser, "existing folder for the copies, on the same drive as the gap")
+    return parser.parse_args(argv)
+
+
+def add_copy_arguments(parser, to_help):
+    parser.add_argument("-t", "--to", required=True, type=Path, metavar="FOLDER", help=to_help)
     parser.add_argument(
         "--verify", action="store_true",
         help="read each copy back from the disk and compare its SHA-256 hash with "
              "that of the original",
+    )
+
+
+def parse_fill_args(argv):
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} fill",
+        description="Copy files, or folders with everything in them, so that they fill "
+                    "the gaps on the drive they are copied to: as many gaps as possible "
+                    "completely, by one or more files each, and what is left over where "
+                    "it leaves the least space. Each copy ends up in one piece. Existing "
+                    "files are never overwritten and incomplete copies are deleted. "
+                    "Dates are copied; permissions, alternate data streams and attributes "
+                    "such as hidden are not. Run from an elevated (Administrator) prompt.",
+    )
+    parser.add_argument(
+        "files", nargs="+", type=Path, metavar="file", help="file or folder to copy",
+    )
+    add_copy_arguments(parser, "existing folder for the copies, on the drive with the gaps")
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="show what would be done, but do not copy anything; where files go can "
+             "still change a little, as creating them takes some space as well",
     )
     return parser.parse_args(argv)
 
@@ -933,11 +1201,8 @@ def resolve_files(files):
     return paths
 
 
-def find_gap(drive, gap):
-    """Check that a gap is still the same.
-
-    Return (kernel32, cluster size, clusters on the volume).
-    """
+def scan_drive(drive):
+    """Return (kernel32, cluster size, gaps, clusters on the volume)."""
     try:
         k32 = load_kernel32()
         cluster_size = get_cluster_size(k32, drive)
@@ -945,6 +1210,15 @@ def find_gap(drive, gap):
             gaps, total = scan_volume(k32, volume)
     except OSError as exc:
         raise drive_failure(drive, exc) from exc
+    return k32, cluster_size, gaps, total
+
+
+def find_gap(drive, gap):
+    """Check that a gap is still the same.
+
+    Return (kernel32, cluster size, clusters on the volume).
+    """
+    k32, cluster_size, gaps, total = scan_drive(drive)
     count = dict(gaps).get(gap[0])
     if count is None:
         raise Failure(f"there is no gap {format_gap_id(drive, gap)} (any more); "
@@ -962,15 +1236,20 @@ def check_fit(drive, gap, needed, cluster_size):
                       f"{format_size(gap[1] * cluster_size)}")
 
 
-def print_summary(verb, sources, sizes, drive, gap, needed, cluster_size):
-    """Print the size of each named file or folder and of the gap they go into.
+def print_sources(verb, sources, sizes):
+    """Print the size of each named file or folder.
 
     sizes is [(path, bytes), ...] for everything that was found in the sources.
     """
     for source in sources:
         own = [size for path, size in sizes if path.is_relative_to(source)]
         if own:  # not if it is only another hard link to a file listed before
-            print(f"to {verb}: {source} ({format_size(sum(own))})")
+            print(f"to {verb}: {source} ({format_size(sum(own))})", flush=True)
+
+
+def print_summary(verb, sources, sizes, drive, gap, needed, cluster_size):
+    """Print the size of each named file or folder and of the gap they go into."""
+    print_sources(verb, sources, sizes)
     print(f"into gap {format_gap_id(drive, gap)} ({format_size(gap[1] * cluster_size)}), "
           f"leaving {format_size((gap[1] - needed) * cluster_size)} of it free", flush=True)
 
@@ -1134,77 +1413,49 @@ def list_copies(sources, folder):
     return entries
 
 
-def copy_entries(args, k32, cluster_size, entries, created):
-    """Copy what list_copies returned, adding each new folder to created."""
-    drive, gap = args.gap
-    for source, destination, size in entries:
-        if size is None:
-            if not args.dry_run:
-                try:
-                    long_path(destination).mkdir()
-                    created.append((source, destination))
-                    with open_volume(k32, drive) as volume:
-                        keep_folder_out_of_gap(k32, volume, destination.parent, gap)
-                except OSError as exc:
-                    raise Failure(f"cannot create {destination}: {exc}\nFiles after it "
-                                  "were not copied.") from exc
-            print(f"{'would create' if args.dry_run else 'created'} folder {destination}",
-                  flush=True)
-            continue
-
-        digest = None
-        if args.dry_run:
-            clusters = -(-size // cluster_size)
-            target, _ = take_space(gap, clusters, args.side)
-        else:
-            print(f"copying {source} ({format_size(size)})...", flush=True)
-            try:
-                with open_volume(k32, drive) as volume:
-                    target, clusters, digest = copy_file(
-                        k32, volume, source, destination, gap, args.side, args.verify,
-                    )
-            except VerificationError as exc:
-                raise Failure(describe_failed_verification(source, destination, exc)) from exc
-            except OSError as exc:
-                raise Failure(f"cannot copy {source}: {exc}\nFiles after it were not "
-                              "copied.") from exc
-        if clusters and target is not None:
-            where = f"clusters {target}-{target + clusters - 1}"
-        else:
-            where = "no clusters, because it is empty or small enough for the MFT"
-        print(f"{'would copy' if args.dry_run else 'copied'} to {destination}, {where}",
-              flush=True)
-        if digest:
-            print(f"verified, SHA-256 {digest}", flush=True)
-        _, gap = take_space(gap, clusters, args.side)
-
-
-def run_copy(args):
-    drive, gap = args.gap
-    sources = resolve_files(args.files)
-    folder = resolve_path(args.to)
-    if folder.drive.upper() != drive:
-        raise Failure(f"{folder} is not on {drive}, where gap "
-                      f"{format_gap_id(drive, gap)} is")
+def copy_and_report(k32, source, destination, size, mode, place, verify):
+    """Copy a file as copy_file does, and print what happens. Return its clusters."""
+    print(f"copying {source} ({format_size(size)})...", flush=True)
     try:
-        attributes = long_path(folder).stat().st_file_attributes
+        target, clusters, digest = copy_file(k32, source, destination, mode, place, verify)
+    except VerificationError as exc:
+        raise Failure(describe_failed_verification(source, destination, exc)) from exc
     except OSError as exc:
-        raise Failure(f"cannot read {folder}: {exc}") from exc
-    if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
-        raise Failure(f"{folder} is not a folder")
-    if attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
-        raise Failure(f"{folder} compresses new files, which is not supported")
+        raise Failure(f"cannot copy {source}: {exc}\nFiles after it were not copied.") from exc
+    print_copy("copied", destination, target, clusters)
+    if digest:
+        print(f"verified, SHA-256 {digest}", flush=True)
+    return clusters
 
-    entries = list_copies(sources, folder)
-    k32, cluster_size, _ = find_gap(drive, gap)
-    needed = sum(-(-size // cluster_size) for _, _, size in entries if size is not None)
-    check_fit(drive, gap, needed, cluster_size)
-    sizes = [(path, size or 0) for path, _, size in entries]
-    print_summary("copy", sources, sizes, drive, gap, needed, cluster_size)
 
+def print_copy(verb, destination, target, clusters):
+    if clusters and target is not None:
+        where = f"clusters {target}-{target + clusters - 1}"
+    else:
+        where = "no clusters, because it is empty or small enough for the MFT"
+    print(f"{verb} to {destination}, {where}", flush=True)
+
+
+def create_folder(source, destination, created):
+    """Create a folder for copies and add it to created."""
+    try:
+        long_path(destination).mkdir()
+    except OSError as exc:
+        raise Failure(f"cannot create {destination}: {exc}\nFiles after it "
+                      "were not copied.") from exc
+    created.append((source, destination))
+    print(f"created folder {destination}", flush=True)
+
+
+@contextmanager
+def finished_folders():
+    """Provide a list for the folders that are created, as (source, destination).
+
+    Copies their dates in the end, or deletes those that are still empty after an error.
+    """
     created = []
     try:
-        copy_entries(args, k32, cluster_size, entries, created)
+        yield created
     except BaseException:
         # Folders that are still empty would only be in the way of another attempt.
         for _, destination in reversed(created):
@@ -1216,12 +1467,200 @@ def run_copy(args):
         copy_dates(source, destination)
 
 
+def copy_entries(args, k32, entries, created):
+    """Copy what list_copies returned into a gap, adding each new folder to created."""
+    drive, gap = args.gap
+    for source, destination, size in entries:
+        if size is None:
+            create_folder(source, destination, created)
+            try:
+                with open_volume(k32, drive) as volume:
+                    keep_folder_out_of_gap(k32, volume, destination.parent, gap)
+            except OSError as exc:
+                raise Failure(f"cannot move the index of {destination.parent} out of the "
+                              f"gap: {exc}\nFiles after it were not copied.") from exc
+            continue
+
+        def place(clusters, path=destination, gap=gap):
+            with open_volume(k32, drive) as volume:
+                keep_folder_out_of_gap(k32, volume, path.parent, gap)
+                if not clusters:
+                    return None
+                if clusters > gap[1]:
+                    raise OSError("the file does not fit in the gap")
+                target, _ = take_space(gap, clusters, args.side)
+                place_new_file(k32, volume, path, clusters, target)
+                return target
+
+        clusters = copy_and_report(k32, source, destination, size, "xb", place, args.verify)
+        _, gap = take_space(gap, clusters, args.side)
+
+
+def show_copies(args, cluster_size, entries):
+    """Print what copy_entries would do."""
+    _, gap = args.gap
+    for _, destination, size in entries:
+        if size is None:
+            print(f"would create folder {destination}")
+            continue
+        clusters = -(-size // cluster_size)
+        target, rest = take_space(gap, clusters, args.side)
+        print_copy("would copy", destination, target, clusters)
+        gap = rest
+
+
+def check_destination(folder):
+    """Raise Failure unless files can be copied to this folder."""
+    try:
+        attributes = long_path(folder).stat().st_file_attributes
+    except OSError as exc:
+        raise Failure(f"cannot read {folder}: {exc}") from exc
+    if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+        raise Failure(f"{folder} is not a folder")
+    if attributes & stat.FILE_ATTRIBUTE_COMPRESSED:
+        raise Failure(f"{folder} compresses new files, which is not supported")
+
+
+def run_copy(args):
+    drive, gap = args.gap
+    sources = resolve_files(args.files)
+    folder = resolve_path(args.to)
+    if folder.drive.upper() != drive:
+        raise Failure(f"{folder} is not on {drive}, where gap "
+                      f"{format_gap_id(drive, gap)} is")
+    check_destination(folder)
+
+    entries = list_copies(sources, folder)
+    k32, cluster_size, _ = find_gap(drive, gap)
+    needed = sum(-(-size // cluster_size) for _, _, size in entries if size is not None)
+    check_fit(drive, gap, needed, cluster_size)
+    sizes = [(path, size or 0) for path, _, size in entries]
+    print_summary("copy", sources, sizes, drive, gap, needed, cluster_size)
+    if args.dry_run:
+        show_copies(args, cluster_size, entries)
+        return
+    with finished_folders() as created:
+        copy_entries(args, k32, entries, created)
+
+
+@contextmanager
+def placeholders():
+    """Provide a set for the empty files that are created for copies.
+
+    Those that are still in it in the end are deleted, unless they are no longer empty.
+    """
+    paths = set()
+    try:
+        yield paths
+    finally:
+        for path in paths:
+            try:
+                if not long_path(path).stat().st_size:
+                    long_path(path).unlink()
+            except FileNotFoundError:
+                pass  # the copy failed and was deleted
+            except OSError as exc:
+                print(f"warning: cannot delete the empty file {path}: {exc}", file=sys.stderr)
+
+
+def print_fill(drive, gaps, sizes, targets):
+    used, full = count_filled(gaps, sizes, targets)
+    print(f"into {used} of the {len(gaps)} gaps on {drive}, {full} of which "
+          f"{'is' if full == 1 else 'are'} then full", flush=True)
+
+
+def fill_gaps(args, k32, drive, entries, created, empty):
+    """Copy what list_copies returned into the gaps that it fills best.
+
+    Creates all files before it decides where they go, because that takes clusters too:
+    the indexes of the folders and the MFT grow.
+    """
+    try:
+        cluster_size = get_cluster_size(k32, drive)
+        with open_volume(k32, drive) as volume:
+            record_size = get_record_size(k32, volume)
+    except OSError as exc:
+        raise drive_failure(drive, exc) from exc
+    waiting = []
+    for source, destination, size in entries:
+        if size is None:
+            create_folder(source, destination, created)
+        elif size < record_size:
+            # Only Windows knows whether this fits into the MFT. If not, it is a single
+            # cluster, and can stay where Windows puts it.
+            def find(clusters, path=destination):
+                with open_file(k32, path) as handle:
+                    return read_extents(k32, handle)[0][1] if clusters else None
+
+            copy_and_report(k32, source, destination, size, "xb", find, args.verify)
+        else:
+            try:
+                long_path(destination).open("xb").close()
+            except OSError as exc:
+                raise Failure(f"cannot create {destination}: {exc}\nFiles after it "
+                              "were not copied.") from exc
+            empty.add(destination)
+            waiting.append((source, destination, size))
+
+    try:
+        plan = FillPlan(k32, drive, {destination: -(-size // cluster_size)
+                                      for _, destination, size in waiting})
+    except OSError as exc:
+        raise Failure(f"cannot plan where the files go: {exc}") from exc
+    print_fill(drive, plan.gaps, plan.sizes.values(), plan.targets.values())
+    # Large files first, as Windows needs free space to put them in place.
+    for source, destination, size in sorted(waiting, key=lambda entry: -entry[2]):
+        copy_and_report(
+            k32, source, destination, size, "r+b",
+            lambda clusters, path=destination: plan.place(path, clusters), args.verify,
+        )
+        empty.remove(destination)
+
+
+def run_fill(args):
+    sources = resolve_files(args.files)
+    folder = resolve_path(args.to)
+    drive = folder.drive.upper()
+    if not re.fullmatch("[A-Z]:", drive):
+        raise Failure(f"{folder} is not on a drive with a letter")
+    check_destination(folder)
+
+    entries = list_copies(sources, folder)
+    k32, cluster_size, gaps, _ = scan_drive(drive)
+    sizes = [0 if size is None or size <= USUAL_LARGEST_IN_MFT else -(-size // cluster_size)
+             for _, _, size in entries]
+    needed, free = sum(sizes), sum(count for _, count in gaps)
+    if needed > free:
+        raise Failure(f"the files need {format_size(needed * cluster_size)}, but {drive} has "
+                      f"only {format_size(free * cluster_size)} free")
+    targets = plan_fill(gaps, sizes)
+    if targets is None:
+        largest = max(count for _, count in gaps)
+        raise Failure(
+            f"found no way to fit the files into the gaps on {drive} in one piece each\n"
+            f"The largest file needs {format_size(max(sizes) * cluster_size)} and the largest "
+            f"gap has {format_size(largest * cluster_size)}.")
+    print_sources("copy", sources, [(path, size or 0) for path, _, size in entries])
+    if args.dry_run:
+        print_fill(drive, gaps, sizes, targets)
+        for (_, destination, size), clusters, target in zip(entries, sizes, targets, strict=True):
+            if size is None:
+                print(f"would create folder {destination}")
+            else:
+                print_copy("would copy", destination, target, clusters)
+        return
+    with finished_folders() as created, placeholders() as empty:
+        fill_gaps(args, k32, drive, entries, created, empty)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["move"]:
         run, args = run_move, parse_move_args(argv[1:])
     elif argv[:1] == ["copy"]:
         run, args = run_copy, parse_copy_args(argv[1:])
+    elif argv[:1] == ["fill"]:
+        run, args = run_fill, parse_fill_args(argv[1:])
     elif argv[:1] == ["slide"]:
         run, args = run_slide, parse_slide_args(argv[1:])
     else:

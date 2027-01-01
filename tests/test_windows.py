@@ -9,6 +9,7 @@ import csv
 import ctypes
 import hashlib
 import io
+import itertools
 import os
 import re
 import subprocess
@@ -128,6 +129,30 @@ class Workspace:
         assert gap["left_file"] == str(left)
         assert gap["right_file"] == str(right)
         return gap["id"], start, start + clusters
+
+    def make_gaps(self, *sizes):
+        """Make gaps of these sizes that are next to each other, with a file in between."""
+        parts = [(self.write("before.bin", 5), 5)]
+        doomed = []
+        for i, clusters in enumerate(sizes):
+            doomed.append(self.write(f"doomed {i}.bin", clusters))
+            parts += [(doomed[-1], clusters), (self.write(f"between {i}.bin", 5), 5)]
+        k32 = gaps_module.load_kernel32()
+        with gaps_module.open_volume(k32, DRIVE) as volume:
+            free, _ = gaps_module.scan_volume(k32, volume)
+            lcn = max(free, key=lambda gap: gap[1])[0]
+            for path, size in parts:
+                gaps_module.place_new_file(k32, volume, path, size, lcn)
+                assert_at(path, lcn, size)
+                lcn += size
+        starts = [fsutil_extents(path)[0][1] for path in doomed]
+        for path in doomed:
+            path.unlink()
+            del self.hashes[path]
+        run("fsutil", "volume", "flush", DRIVE)
+        for start, clusters in zip(starts, sizes, strict=True):
+            assert int(gap_at(start)["clusters"]) == clusters
+        return starts
 
     def make_fragmented(self, name, pieces=5, clusters=10):
         path, other = self.dir / name, self.dir / "spacer.bin"
@@ -663,6 +688,185 @@ def test_copy_refusals(work, make_sources, make_source_folder):
     refused("compresses new files", small, to=compressed)
 
 
+def count_filled(before, paths):
+    """Check that each file is in one piece within one of the gaps that there were before.
+
+    Return the number of gaps that are now full.
+    """
+    used = dict.fromkeys(before, 0)
+    places = []
+    for path in paths:
+        (vcn, lcn, clusters), = fsutil_extents(path)
+        assert vcn == 0
+        start = max(start for start in before if start <= lcn)
+        assert lcn + clusters <= start + before[start], path
+        used[start] += clusters
+        places.append((lcn, lcn + clusters))
+    places.sort()
+    assert all(a[1] <= b[0] for a, b in itertools.pairwise(places))
+    return sum(used[start] == clusters for start, clusters in before.items())
+
+
+def gap_sizes():
+    return {int(gap["start_cluster"]): int(gap["clusters"]) for gap in list_gaps()}
+
+
+def test_fill(work, make_sources, make_source_folder):
+    # There are other gaps from earlier tests, which are just as good if they are as large.
+    work.make_gaps(301, 407, 523, 611)
+    source = make_source_folder({
+        "a/deep/er.bin": 200 * CLUSTER,  # fills 301 together with b.bin
+        "a/one.bin": 407 * CLUSTER - 7,
+        "b.bin": 101 * CLUSTER - 4095,
+        "tiny.txt": 20,
+        "z.bin": 523 * CLUSTER,
+        "empty.bin": 0,
+    })
+    (source / "empty").mkdir()
+    single, = make_sources(single=600 * CLUSTER)
+    for i, path in enumerate([source, *source.rglob("*")]):
+        if path.is_dir():
+            os.utime(path, (1_500_000_000 + i, 1_500_000_000 + i))
+    before = gap_sizes()
+
+    def fill(*args):
+        result = gaps("fill", source, single, "--to", work.dir, *args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stderr == ""
+        filled = re.search(
+            rf"^into \d+ of the \d+ gaps on {DRIVE}, (\d+) of which (is|are) then full$",
+            result.stdout, re.MULTILINE)
+        assert filled, result.stdout
+        return result.stdout, int(filled[1])
+
+    output, expected = fill("--dry-run")
+    assert output.count("would copy to") == 7
+    assert output.count("would create folder") == 4
+    assert expected >= 3
+    copy = work.dir / source.name
+    assert not copy.exists()
+    assert gap_sizes() == before
+
+    output, filled = fill("--verify")
+    assert output.count("verified") == 7
+    content = sorted(path.relative_to(source) for path in source.rglob("*"))
+    assert sorted(path.relative_to(copy) for path in copy.rglob("*")) == content
+    assert copy.stat().st_mtime == source.stat().st_mtime
+    for name in content:
+        assert (copy / name).stat().st_mtime == (source / name).stat().st_mtime, name
+        if (source / name).is_file():
+            assert sha256(copy / name) == sha256(source / name), name
+    large = [copy / name for name in ("a/deep/er.bin", "a/one.bin", "b.bin", "z.bin")]
+    assert count_filled(before, [*large, work.assert_copied(single)]) == filled == expected
+
+
+def test_fill_with_many_files(work, make_source_folder):
+    # The index of the folder and the MFT have to grow for these.
+    work.make_gaps(*range(1, 40))
+    sizes = {f"a rather long file name to grow the index {i:03}": (i % 7 + 1) * CLUSTER
+             for i in range(400)}
+    source = make_source_folder(sizes)
+    before = gap_sizes()
+    result = gaps("fill", source, "--to", work.dir)
+    assert (result.returncode, result.stderr) == (0, ""), result.stdout + result.stderr
+    copy = work.dir / source.name
+    filled = re.search(r"into \d+ of the (\d+) gaps on .*, (\d+) of which", result.stdout)
+    assert filled
+    for name, size in sizes.items():
+        assert sha256(copy / name) == sha256(source / name)
+        assert fsutil_extents(copy / name)[0][2] == size // CLUSTER, "in several pieces"
+    after = gap_sizes()
+    print(f"{len(before)} gaps before, {filled[1]} when the files were created, {filled[2]} "
+          f"to fill, {len(after)} after")
+    assert int(filled[2]) >= 39
+    # Something else can have made or used a few gaps in the meantime.
+    assert abs(int(filled[1]) - int(filled[2]) - len(after)) <= 5
+
+
+def test_fill_when_something_else_takes_the_gap(
+    work, make_sources, run_in_process, monkeypatch,
+):
+    work.make_gaps(331, 347)
+    first, second = make_sources(first=331 * CLUSTER, second=347 * CLUSTER)
+    other = work.write("other.bin", 10)
+    real = gaps_module.place_new_file
+    taken = []
+
+    def take_it_first(k32, volume, path, size, target):
+        if not taken:
+            taken.append(target)
+            gaps_module.move_file(k32, volume, other, 10, target + 50)
+        real(k32, volume, path, size, target)
+
+    monkeypatch.setattr(gaps_module, "place_new_file", take_it_first)
+    code, output, errors = run_in_process(
+        "fill", first, second, "--to", work.dir, terminal=False,
+    )
+    assert (code, errors) == (0, ""), output + errors
+    assert_at(other, taken[0] + 50, 10)
+    for source, clusters in (first, 331), (second, 347):
+        (_, lcn, length), = fsutil_extents(work.assert_copied(source))
+        assert length == clusters
+        assert lcn != taken[0]
+
+
+def test_failed_fill(work, make_source_folder, run_in_process, monkeypatch):
+    work.make_gaps(20)
+    source = make_source_folder({
+        "large.bin": 20 * CLUSTER, "a/bad.bin": 10 * CLUSTER, "a/b/small.bin": 5 * CLUSTER,
+        "tiny.txt": 20,
+    })
+    real = gaps_module.hash_from_disk
+    monkeypatch.setattr(
+        gaps_module, "hash_from_disk",
+        lambda k32, path, size: path.name != "bad.bin" and real(k32, path, size),
+    )
+    code, _, errors = run_in_process(
+        "fill", source, "--to", work.dir, "--verify", terminal=False,
+    )
+    assert code == 1
+    assert "VERIFICATION FAILED" in errors
+    assert "warning" not in errors
+    # What was finished stays, but neither the empty files nor the empty folders.
+    copy = work.dir / source.name
+    assert sorted(copy.rglob("*")) == [copy / "large.bin", copy / "tiny.txt"]
+    assert sha256(copy / "large.bin") == sha256(source / "large.bin")
+
+
+def test_fill_refusals(work, make_sources, tmp_path):
+    small, = make_sources(small=5 * CLUSTER)
+
+    def refused(message, *args, to=work.dir):
+        assert_refused(message, *args, "--to", to, command="fill")
+
+    huge = tmp_path / "huge.bin"
+    huge.touch()
+    assert run("fsutil", "sparse", "setflag", str(huge)).returncode == 0
+    free = gap_sizes().values()
+    assert max(free) + 1 < sum(free)
+    for size, message in (max(free) + 1, "in one piece each"), (sum(free) + 1, "free"):
+        os.truncate(huge, size * CLUSTER)
+        refused(message, huge, small)
+    assert not list(work.dir.iterdir())
+    refused("cannot read", small.parent / "missing")
+    refused("cannot read", small, to=work.dir / "missing")
+    refused("not a folder", small, to=work.write("file.bin", 1))
+    existing = work.dir / small.name
+    existing.write_text("precious")
+    refused("already exists", small)
+    assert existing.read_text() == "precious"
+
+
+def test_record_size():
+    k32 = gaps_module.load_kernel32()
+    with gaps_module.open_volume(k32, DRIVE) as volume:
+        size = gaps_module.get_record_size(k32, volume)
+    info = run("fsutil", "fsinfo", "ntfsinfo", DRIVE).stdout
+    found = re.search(r"Bytes Per FileRecord Segment\s*:\s*(\d+)", info)
+    assert found, info
+    assert size == int(found[1])
+
+
 def test_failed_verification_deletes_the_copy(work, make_sources, run_in_process, monkeypatch):
     gap, start, _ = work.make_gap()
     source, = make_sources(source=5 * CLUSTER)
@@ -780,6 +984,33 @@ def test_new_file_overlapping_its_target(work):
         with gaps_module.open_volume(k32, DRIVE) as volume:
             gaps_module.place_new_file(k32, volume, path, 100, target)
         assert_at(path, target, 100)
+
+
+def test_new_file_when_there_is_hardly_any_free_space(work, monkeypatch):
+    # The same, but with few other clusters to put the parts in that are in the way
+    gap, start, _ = work.make_gap()
+    path = work.write("new.bin", 100)
+    move(gap, path, "--side", "left")
+    k32 = gaps_module.load_kernel32()
+    with gaps_module.open_volume(k32, DRIVE) as volume:
+        # Swap its halves, so that no cluster is free where it should go.
+        with gaps_module.open_file(k32, path) as handle:
+            for vcn, lcn in (0, start + 150), (50, start), (0, start + 50):
+                list(gaps_module.move_clusters(k32, volume, handle, vcn, lcn, 50))
+        assert [extent[1] for extent in fsutil_extents(path)] == [start + 50, start]
+        # Of the clusters that are free at the time, only show those in a small area.
+        real = gaps_module.scan_volume
+
+        def scan_small_area(k32, volume):
+            free, total = real(k32, volume)
+            parts = [(max(lcn, start), min(lcn + count, start + 120)) for lcn, count in free]
+            return [(first, end - first) for first, end in parts if first < end], total
+
+        monkeypatch.setattr(gaps_module, "scan_volume", scan_small_area)
+        gaps_module.place_new_file(k32, volume, path, 100, start)
+        assert_at(path, start, 100)
+        gaps_module.place_new_file(k32, volume, path, 100, start + 7)
+        assert_at(path, start + 7, 100)
 
 
 def test_refuses_file_compressed_by_windows():

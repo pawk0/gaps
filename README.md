@@ -1,7 +1,8 @@
 # defrag
 
 Lists the free-space gaps on a Windows volume, with their sizes and the files on
-both sides, and moves or copies files and whole folders into them.
+both sides, and moves or copies files and whole folders into them. It can also copy a
+folder so that its files fill as many gaps as possible.
 
 Install [uv](https://docs.astral.sh/uv/), then run from an Administrator prompt:
 
@@ -87,6 +88,29 @@ of each file or folder you named and the size of the gap:
 to copy: D:\music (1.20 GiB)
 into gap C-1A2B-5K (2.00 GiB), leaving 818.50 MiB of it free
 ```
+
+To spread files over the gaps of a drive instead of naming one gap, leave out the gap and
+the side. This copies `D:\music` to `C:\backup\music`:
+
+```
+uv run gaps.py fill D:\music --to C:\backup --dry-run
+uv run gaps.py fill D:\music --to C:\backup --verify
+```
+
+It looks for files that fill a gap exactly, one or several per gap, and fills as many gaps
+completely as it can find files for. Each other file goes where it leaves the least space,
+so that large gaps stay large. Before it starts, it shows how many gaps that will be:
+
+```
+to copy: D:\music (1.20 GiB)
+into 312 of the 5480 gaps on C:, 309 of which are then full
+```
+
+Each copy is in one piece, and nothing is copied if there is no way to do that. Files in
+the same folder can end up far from each other, in any gap of the drive. All files are
+created first and are empty until it is their turn, the largest ones first. If copying
+fails halfway, those that are still empty are deleted again. If something else uses a gap
+in the meantime, the remaining files are planned again.
 
 ## Development
 
