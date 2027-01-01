@@ -93,7 +93,7 @@ LOOKUP_BUFFER_LIMIT = 512 * 1024 * 1024
 MOVE_CHUNK_CLUSTERS = 4096
 COPY_CHUNK_BYTES = 4 * 1024 * 1024
 PROGRESS_INTERVAL = 0.25  # seconds
-# Creating a small file and putting it in place takes about as long as copying this much.
+# Putting a small file in place takes about as long as copying or moving this much.
 WORK_PER_FILE = 1024 * 1024
 
 # How long to search for files that fill a gap exactly. More hardly finds any.
@@ -317,38 +317,41 @@ def lookup_files(k32, volume, drive, clusters):
     """Return {cluster: file name} for the clusters whose owner is known."""
     names = {}
     size = LOOKUP_BUFFER_BYTES
-    for i in range(0, len(clusters), LOOKUP_CLUSTERS_PER_CALL):
-        batch = clusters[i:i + LOOKUP_CLUSTERS_PER_CALL]
-        # LOOKUP_STREAM_FROM_CLUSTER_INPUT: DWORD Flags, NumberOfClusters,
-        # LARGE_INTEGER Cluster[]
-        request = struct.pack(f"<II{len(batch)}q", 0, len(batch), *batch)
-        data = (ctypes.c_char * len(request)).from_buffer_copy(request)
-        while True:
-            out = ctypes.create_string_buffer(size)
-            error, _ = device_control(
-                k32, volume, FSCTL_LOOKUP_STREAM_FROM_CLUSTER, data, out,
-            )
-            if error not in (0, ERROR_MORE_DATA, ERROR_INSUFFICIENT_BUFFER):
-                raise ctypes.WinError(error)
-            offset, matches, required = LOOKUP_HEADER.unpack_from(out)
-            if not error and required <= size:
-                break
-            if size >= LOOKUP_BUFFER_LIMIT:
-                raise OSError("the list of file names is too long")
-            size = min(max(size * 2, required), LOOKUP_BUFFER_LIMIT)
+    with Progress("looking up clusters", len(clusters)) as progress:
+        for i in range(0, len(clusters), LOOKUP_CLUSTERS_PER_CALL):
+            if i:
+                progress.count(i, estimate=True)
+            batch = clusters[i:i + LOOKUP_CLUSTERS_PER_CALL]
+            # LOOKUP_STREAM_FROM_CLUSTER_INPUT: DWORD Flags, NumberOfClusters,
+            # LARGE_INTEGER Cluster[]
+            request = struct.pack(f"<II{len(batch)}q", 0, len(batch), *batch)
+            data = (ctypes.c_char * len(request)).from_buffer_copy(request)
+            while True:
+                out = ctypes.create_string_buffer(size)
+                error, _ = device_control(
+                    k32, volume, FSCTL_LOOKUP_STREAM_FROM_CLUSTER, data, out,
+                )
+                if error not in (0, ERROR_MORE_DATA, ERROR_INSUFFICIENT_BUFFER):
+                    raise ctypes.WinError(error)
+                offset, matches, required = LOOKUP_HEADER.unpack_from(out)
+                if not error and required <= size:
+                    break
+                if size >= LOOKUP_BUFFER_LIMIT:
+                    raise OSError("the list of file names is too long")
+                size = min(max(size * 2, required), LOOKUP_BUFFER_LIMIT)
 
-        raw = out.raw
-        for _ in range(matches):
-            step, _, _, cluster = LOOKUP_ENTRY.unpack_from(raw, offset)
-            name_start = offset + LOOKUP_ENTRY.size
-            name_end = name_start
-            while raw[name_end:name_end + 2] not in (b"\0\0", b""):
-                name_end += 2
-            name = raw[name_start:name_end].decode("utf-16-le", "surrogatepass")
-            names.setdefault(cluster, clean_stream_name(drive, name))
-            if step == 0:
-                break
-            offset += step
+            raw = out.raw
+            for _ in range(matches):
+                step, _, _, cluster = LOOKUP_ENTRY.unpack_from(raw, offset)
+                name_start = offset + LOOKUP_ENTRY.size
+                name_end = name_start
+                while raw[name_end:name_end + 2] not in (b"\0\0", b""):
+                    name_end += 2
+                name = raw[name_start:name_end].decode("utf-16-le", "surrogatepass")
+                names.setdefault(cluster, clean_stream_name(drive, name))
+                if step == 0:
+                    break
+                offset += step
     return names
 
 
@@ -569,7 +572,7 @@ def count_filled(gaps, sizes, targets):
 
 
 class Overall:
-    """How far a command is that copies many files. Only counts the time spent on files.
+    """How far a command is with many files. Only counts the time spent on files.
 
     passes is how often the contents of each file are gone through: twice to verify them.
     """
@@ -675,10 +678,17 @@ class Progress:
             self.show(f"{percent}  {format_size(done)} of {format_size(self.total)}  {rate}  "
                       f"{left}")
 
-    def count(self, done):
-        """Show how many things are done, for what is not measured in bytes."""
+    def count(self, done, estimate=False):
+        """Show how many things are done, for what is not measured in bytes.
+
+        With estimate, also show the time left, for things that take equally long.
+        """
         if self.is_due():
-            self.show(f"{self.label} {done} of {self.total}")
+            text = f"{self.label} {done} of {self.total}"
+            if estimate and done:
+                seconds = (self.shown - self.started) * (self.total - done) / done
+                text += f"  {format_duration(seconds)} left"
+            self.show(text)
 
 
 @contextmanager
@@ -691,12 +701,26 @@ def status(text):
 
 @contextmanager
 def overall_progress(sizes, passes):
-    """Show the progress of all files too, while files of these sizes are copied."""
-    Progress.overall = Overall(sizes, passes)
+    """Show the progress of all files too, while files of these sizes are copied or moved.
+
+    Changes nothing for a single file, whose own progress says it all.
+    """
+    if len(sizes) > 1:
+        Progress.overall = Overall(sizes, passes)
     try:
         yield
     finally:
         Progress.overall = None
+
+
+def start_file():
+    """Return what to print in front of the next file: how far the command is."""
+    return f"[{Progress.overall.start_file()}] " if Progress.overall else ""
+
+
+def finish_file(size):
+    if Progress.overall:
+        Progress.overall.finish_file(size)
 
 
 def move_clusters(k32, volume, handle, vcn, lcn, count):
@@ -760,7 +784,7 @@ def move_file(k32, volume, path, size, target):
     cluster_size = get_cluster_size(k32, path.drive)
     done = 0
     with open_file(k32, path) as handle, \
-            Progress("moving", size * cluster_size) as progress:
+            Progress("moving", size * cluster_size, counted=True) as progress:
         extents = read_extents(k32, handle)
         if any(lcn < 0 for _, lcn, _ in extents) or sum(e[2] for e in extents) != size:
             raise OSError("the file changed in the meantime")
@@ -1389,27 +1413,33 @@ def list_moves(k32, paths):
     for path in paths:
         refuse_whole_drive(path)
         movable = False
-        for entry, info in walk(path):
-            if is_link(info):
-                print(f"skipping {entry}, which is a link to another place")
-                continue
-            # The same file can be found twice, through hard links or because both
-            # it and its folder were named. The ID is 0 if it could not be read.
-            key = info.st_ino or entry
-            if key in seen:
-                movable = True
-                continue
-            seen.add(key)
-            try:
-                clusters = count_movable_clusters(k32, entry)
-            except OSError as exc:
-                raise Failure(f"cannot read {entry}: {exc}") from exc
-            is_folder = stat.S_ISDIR(info.st_mode)
-            if clusters:
-                moves.append((entry, f"the index of {entry}" if is_folder else entry, clusters))
-                movable = True
-            elif not is_folder:
-                small += 1
+        with status("listing the files"):
+            entries = walk(path)
+        with Progress("reading where the files are", len(entries)) as progress:
+            for number, (entry, info) in enumerate(entries):
+                progress.count(number)
+                if is_link(info):
+                    progress.hide()
+                    print(f"skipping {entry}, which is a link to another place")
+                    continue
+                # The same file can be found twice, through hard links or because both
+                # it and its folder were named. The ID is 0 if it could not be read.
+                key = info.st_ino or entry
+                if key in seen:
+                    movable = True
+                    continue
+                seen.add(key)
+                try:
+                    clusters = count_movable_clusters(k32, entry)
+                except OSError as exc:
+                    raise Failure(f"cannot read {entry}: {exc}") from exc
+                is_folder = stat.S_ISDIR(info.st_mode)
+                if clusters:
+                    description = f"the index of {entry}" if is_folder else entry
+                    moves.append((entry, description, clusters))
+                    movable = True
+                elif not is_folder:
+                    small += 1
         if not movable:
             raise Failure(f"{path} has no clusters of its own to move "
                           "(it is empty or small enough to be stored in the MFT)")
@@ -1434,26 +1464,29 @@ def run_move(args):
     sizes = [(path, clusters * cluster_size) for path, _, clusters in moves]
     print_summary("move", paths, sizes, drive, gap, needed, cluster_size)
 
-    for path, description, size in moves:
-        target, gap = take_space(gap, size, args.side)
-        if not args.dry_run:
-            print(f"moving {description} ({format_size(size * cluster_size)})...", flush=True)
-            try:
-                with open_volume(k32, drive) as volume:
-                    move_file(k32, volume, path, size, target)
-            except OSError as exc:
-                raise Failure(f"cannot move {description}: {exc}\nIts contents are intact, "
-                              "but it may have been moved partly. Files after it were "
-                              "not moved.") from exc
-        print(f"{'would move' if args.dry_run else 'moved'} {description} to clusters "
-              f"{target}-{target + size - 1}", flush=True)
+    with overall_progress([size for _, size in sizes], 1):
+        for path, description, size in moves:
+            target, gap = take_space(gap, size, args.side)
+            if not args.dry_run:
+                print(f"{start_file()}moving {description} ({format_size(size * cluster_size)})...",
+                      flush=True)
+                try:
+                    with open_volume(k32, drive) as volume:
+                        move_file(k32, volume, path, size, target)
+                except OSError as exc:
+                    raise Failure(f"cannot move {description}: {exc}\nIts contents are intact, "
+                                  "but it may have been moved partly. Files after it were "
+                                  "not moved.") from exc
+                finish_file(size * cluster_size)
+            print(f"{'would move' if args.dry_run else 'moved'} {description} to clusters "
+                  f"{target}-{target + size - 1}", flush=True)
 
 
 def run_slide(args):
     drive, gap = args.gap
     k32, cluster_size, total = find_gap(drive, gap)
     try:
-        with open_volume(k32, drive) as volume:
+        with open_volume(k32, drive) as volume, status("looking up the file next to the gap"):
             names = find_neighbours(k32, volume, drive, [gap], total)[0]
     except OSError as exc:
         raise Failure(f"cannot look up the file next to the gap: {exc}") from exc
@@ -1513,9 +1546,7 @@ def list_copies(sources, folder):
 
 def copy_and_report(k32, source, destination, size, mode, place, verify):
     """Copy a file as copy_file does, and print what happens. Return its clusters."""
-    overall = Progress.overall
-    position = f"[{overall.start_file()}] " if overall else ""
-    print(f"{position}copying {source} ({format_size(size)})...", flush=True)
+    print(f"{start_file()}copying {source} ({format_size(size)})...", flush=True)
     try:
         target, clusters, digest = copy_file(k32, source, destination, mode, place, verify)
     except VerificationError as exc:
@@ -1525,8 +1556,7 @@ def copy_and_report(k32, source, destination, size, mode, place, verify):
     print_copy("copied", destination, target, clusters)
     if digest:
         print(f"verified, SHA-256 {digest}", flush=True)
-    if overall:
-        overall.finish_file(size)
+    finish_file(size)
     return clusters
 
 
@@ -1632,7 +1662,8 @@ def run_copy(args):
                       f"{format_gap_id(drive, gap)} is")
     check_destination(folder)
 
-    entries = list_copies(sources, folder)
+    with status("listing the files"):
+        entries = list_copies(sources, folder)
     k32, cluster_size, _ = find_gap(drive, gap)
     needed = sum(-(-size // cluster_size) for _, _, size in entries if size is not None)
     check_fit(drive, gap, needed, cluster_size)
@@ -1641,7 +1672,8 @@ def run_copy(args):
     if args.dry_run:
         show_copies(args, cluster_size, entries)
         return
-    with finished_folders() as created:
+    copied = [size for _, _, size in entries if size is not None]
+    with finished_folders() as created, overall_progress(copied, 2 if args.verify else 1):
         copy_entries(args, k32, entries, created)
 
 

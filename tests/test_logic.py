@@ -443,6 +443,14 @@ def test_progress_can_be_hidden(capsys, clock, set_terminal):
     assert capsys.readouterr().err == ""
 
 
+def test_progress_with_estimate(capsys, clock, set_terminal):
+    set_terminal(80)
+    with gaps.Progress("looking up clusters", 400) as progress:
+        clock.now += 30
+        progress.count(100, estimate=True)
+        assert capsys.readouterr().err == "\rlooking up clusters 100 of 400  0:01:30 left"
+
+
 def test_status(capsys, set_terminal):
     set_terminal(80)
     with gaps.status("planning"):
@@ -459,7 +467,7 @@ def test_overall_progress(capsys, clock, set_terminal, monkeypatch):
         overall = gaps.Progress.overall
         assert overall
         clock.now += 1000  # what happens before the first file does not count
-        assert overall.start_file() == "1 of 2, 0%"
+        assert gaps.start_file() == "[1 of 2, 0%] "
         with gaps.Progress("reserving space", 49 * mib) as progress:
             clock.now += 1
             progress.update(49 * mib)
@@ -475,12 +483,24 @@ def test_overall_progress(capsys, clock, set_terminal, monkeypatch):
         assert "verifying   2%" in (line := capsys.readouterr().err)
         assert "(all files: 50%, 0:00:10 left)" in line
         clock.now += 89
-        overall.finish_file(49 * mib)
+        gaps.finish_file(49 * mib)
         clock.now += 1000  # nor what happens between files
-        assert overall.start_file() == "2 of 2, 99%, 0:00:01 left"
-        overall.finish_file(0)
+        assert gaps.start_file() == "[2 of 2, 99%, 0:00:01 left] "
+        gaps.finish_file(0)
         assert overall.describe() == "100%, 0:00:00 left"
     assert gaps.Progress.overall is None
+
+
+def test_no_overall_progress_for_a_single_file(capsys, clock, set_terminal):
+    set_terminal(80)
+    with gaps.overall_progress([100], 1):
+        assert gaps.start_file() == ""
+        with gaps.Progress("copying", 100, counted=True) as progress:
+            clock.now += 1
+            progress.update(50)
+        assert "50 B of 100 B" in (line := capsys.readouterr().err)
+        assert "all files" not in line
+        gaps.finish_file(100)
 
 
 def test_overall_progress_when_a_file_grows(clock):
